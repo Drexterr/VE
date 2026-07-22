@@ -1,497 +1,163 @@
-# Ode Roadmap
+# Reels AI Editor — Roadmap
+
+Phases below follow `ai-video-editor-SRD.md` §11, expanded into concrete build tasks. Each phase
+should end with something demoable end-to-end, not a pile of half-finished pieces.
 
 ## Phase Status
 
 | Phase | Name | Status |
 |---|---|---|
-| 1 | Foundation | ✅ Complete |
-| 2 | AI Core | ✅ Complete |
-| 3 | Local Auth | ✅ Complete |
-| 4 | Retention & Growth | ✅ Complete |
-| 5 | Scale & B2B | ✅ Complete |
-| 6 | Therapy Mode | ✅ Complete |
-| 7 | Longitudinal Intelligence | ✅ Complete |
-| 8 | Enhanced Therapy Mode | ✅ Complete |
-| - | UX Polish | ✅ Complete |
-| - | Store Launch Prep | 🚧 In Progress (see docs/LAUNCH_CHECKLIST.md) |
-| 9 | Therapist Workspace | ✅ Complete |
+| 0 | Smart Assist | 🚧 In Progress |
+| 1 | Prompt-Driven Auto-Edit | ⬜ Not Started |
+| 2 | Iterative Refinement + Full NLE Parity | ⬜ Not Started |
+| 3 | Reference-Video Replication | ⬜ Not Started (needs legal sign-off first — see DECISIONS.md ADR-002) |
+| 4 | Direct Publishing + Scale | ⬜ Not Started (Meta App Review to be submitted during Phase 2) |
 
 ---
 
-## Phase 1 - Foundation ✅
-Migration: `000001_init.up.sql`
+## Phase 0 — Smart Assist 🚧
 
-Built:
-- Users, entries, dead letter queue schema
-- Audio upload pipeline (presign → MinIO PUT → entry creation → Redis job)
-- Whisper transcription worker
-- Supabase JWT auth + auto-provisioning
-- Basic entry CRUD with pagination
-- Health check endpoint
+**Goal:** validate the render pipeline and preset system without the hardest AI-agent work.
+Fastest path to something demoable (SRD §11).
 
----
+Scope: auto-transcription, auto-captions, auto-highlight of best clips, apply-a-preset — no
+free-form prompting yet.
 
-## Phase 2 - AI Core ✅
-Migration: `000002_phase2.up.sql`
+Build tasks:
+- [ ] Monorepo scaffold: `apps/web`, `apps/api`, `services/ml`, `packages/edl-schema`,
+      docker-compose (Postgres, Redis, MinIO)
+- [ ] EDL schema v0 (`packages/edl-schema`) — tracks, clips, effects, keyframes, text, captions
+- [ ] DB migrations: `users`, `projects`, `media`, `media_analysis`, `edl_versions`,
+      `edl_operations`, `presets`, `render_jobs`, `credits_ledger`
+- [ ] Media upload pipeline: presign → direct-to-storage PUT → `POST /media` → `ingest` job
+- [ ] ML sidecar: FastAPI skeleton, Redis job consumer, callback to API
+- [ ] ASR pipeline (faster-whisper, word-level timestamps) — FR-2
+- [ ] Scene/shot boundary detection (PySceneDetect) — FR-2
+- [ ] Auto-caption generation from transcript, styleable presets (karaoke, bold pop-on) — FR-8
+- [ ] Auto-highlight: rank clips/segments by a simple heuristic (speech density, scene-cut
+      density) — no LLM required yet, this is Phase 0's "smart" without the agent
+- [ ] Preset data model + a handful of seeded presets (pacing template, caption style,
+      transition pack) — FR-6, ADR-006
+- [ ] `apply_preset` as a direct EDL mutation (no agent loop yet — presets apply deterministically)
+- [ ] FFmpeg render worker: EDL → filter graph → Reels-spec export (9:16, bitrate, duration) — FR-9
+- [ ] Minimal web UI: upload, apply preset, preview, download
+- [ ] Credits ledger wired to render jobs (NFR-2) — even if pricing isn't finalized, the
+      tracking must exist before Phase 1 adds agent-turn costs
 
-Built:
-- Full `entry_analysis` schema (mood_score, emotional_tone, topics, key_quotes, reflection, morning_nudge, is_crisis)
-- Two-stage crisis detection (keyword + Claude confirmation, fail-safe)
-- Context builder (last 5 entries → emotion trend + topic trend injected into prompts)
-- Claude reflection generation (structured JSON output, 7-field schema)
-- Follow-up conversations (3-turn cap, grounded in original entry)
-- Mood tracking: GET /mood/weekly + GET /mood/streak
-- Full-text search via tsvector + GIN index
-- FCM push notifications + user_devices table
-- Morning nudge scheduler (timezone-aware, polls every 60s)
-- Timeline endpoint (entries + analyses combined)
-
----
-
-## Phase 3 - Local Auth ✅
-Migration: `000003_auth.up.sql`
-
-Built:
-- `password_hash` column on users
-- POST /auth/register + POST /auth/login via bcrypt + JWT
-- Dev-friendly: no Supabase setup required
+**Exit criteria:** a user can upload raw clips, pick a preset, and download a captioned,
+correctly-formatted Reels export — with zero free-text prompting.
 
 ---
 
-## Phase 4 - Retention & Growth ✅
+## Phase 1 — Prompt-Driven Auto-Edit
 
-### 4a - Onboarding ✅
-- Goal selection screen on first open (stress / anxiety / grief / relationships / career / curious)
-- Goal stored in users table (new column)
-- Goal injects into Claude system prompt to personalize reflection tone
-- "What name should I call you?" during onboarding
+**Goal:** the core "AI controls the editor" value prop, working end-to-end, before adding more
+input types (reference video, iterative refinement) on top of it.
 
-### 4b - Weekly Emotional Review ✅
-- Hourly scheduler: schedules pending row on last Sunday 10 AM per user's timezone (idempotent)
-- Claude generates a "week in review" narrative from the 7-day entry summaries
-- FCM push delivered on completion; narrative stored in `weekly_reviews` table
-- GET /reviews/weekly/latest and GET /reviews/weekly API endpoints
-- Weekly review card displayed on mobile Mood screen
+Scope: full agent tool-calling loop building an EDL from a free-text prompt; manual timeline
+editor for review/adjustment.
 
-### 4c - Streak Mechanics Overhaul ✅
-- Streak freeze: `streak_freeze_count` on users (max 3); auto-granted 1 per week via WeeklyReviewScheduler; POST /streak/freeze to apply
-- Freeze days stored in `streak_freeze_days` table; included in streak calculation (union with entry days)
-- GET /mood/streak returns `next_milestone` and `freeze_count`
-- "Comeback" card when streak == 0 (non-guilt language + freeze button if available)
-- Milestone modal celebration at 7 / 21 / 50 / 100 days with share via native Share API
+Build tasks:
+- [ ] Full tool set from SRD §7 implemented as validated EDL mutations: `add_clip_to_timeline`,
+      `trim_clip`, `add_transition`, `add_text_overlay`, `add_caption_track`,
+      `apply_color_grade`, `add_audio_track`, `sync_cuts_to_beat`, `set_pacing_curve`,
+      `add_keyframe`, `track_subject`, `apply_chroma_key`, `apply_speed_ramp`
+- [ ] Agent tool-calling loop (`services/agent/loop.ts`) — synchronous request/response per
+      ADR pattern (not queued)
+- [ ] Face/object detection + basic tracking in ML sidecar — FR-13, feeds `track_subject`
+- [ ] Audio beat/tempo detection — feeds `sync_cuts_to_beat`
+- [ ] `edl_operations` reasoning capture wired through every tool call — NFR-3, ADR-005
+- [ ] Full multi-track timeline UI: drag-trim, ripple/roll trim, split, waveform display,
+      multi-track layering — FR-7 (subset), consuming/producing the same tool calls as the agent
+      (ADR-010)
+- [ ] Undo/redo via `edl_versions` history — FR-10
+- [ ] `render_preview()` — fast, lower-res preview render distinct from `render_final()`
+- [ ] Latency budget check against NFR-1 (low single-digit minutes for a 30-60s Reel) —
+      instrument render worker timing from day one
 
-### 4d - Shareable Insight Cards ✅
-- Not the journal content - anonymized mood arc + top emotion for the week
-- Generate as image on mobile, share via native share sheet
-- Zero-cost viral acquisition loop
-
-### 4e - Hindi + Hinglish Support ✅
-- Whisper already detects language and returns it in `entries.language`
-- New Hindi system prompt in prompts.go
-- Hinglish detection (mixed Hindi-English) → use Hinglish prompt variant
-- Language auto-detected, no user setting needed
-
-### 4f - Prompt Modes ✅
-- Rant Mode: no analysis, just transcription + acknowledgement
-- Gratitude Mode: AI asks 3 specific gratitude follow-ups after listening
-- Decision Mode: Socratic follow-up for decisions
-- Processing Mode: current default
-- Dream Mode: dual-lens dream analysis (see 4f-i)
-- Mode selection on record screen
-
-### 4f-i - Dream Decoder (Dual Lens) ✅
-Migrations: `000016_dream_decoder.up.sql`, `000023_dream_lenses.up.sql`
-
-When a user records a dream entry (`mode = "dream"`), the analysis pipeline runs a specialized prompt that produces two interpretive lenses in addition to the standard reflection fields:
-
-**Psychological lens** (`psychological_lens`): Jungian / depth-psychology reading. Draws on Jungian archetypes (shadow, anima/animus, Self), universal dream symbols (water = unconscious, house = self, falling = loss of control, being chased = avoidance), and explores what the dream might be touching emotionally. Warm and exploratory, not diagnostic.
-
-**Vedic lens** (`vedic_lens`): Vedic Svapna Shastra / Hindu mythology reading. Draws on dream symbolism from the Atharva Veda, Brihadaranyaka Upanishad, and classical texts. Considers time-of-dream (pre-dawn = sattvic/significant), auspicious symbols (cows, elephants, white flowers, clear water, temples, deities), inauspicious symbols (corpses, teeth falling, darkness, oil), and recurring dreams as potential samskaric patterns. Presented as a cultural/spiritual perspective, not a prediction.
-
-Both lenses are stored in `entry_analysis.psychological_lens` and `entry_analysis.vedic_lens` (TEXT, NULL for non-dream entries). Both appear in `GET /entries/:id/analysis` when `mode = "dream"`.
-
-### 4g - Life Graph ✅
-- 30 / 90 / 365 day mood trendline with range selector
-- Period-over-period mood delta (avg_mood vs prior equal window)
-- Top-3 emotion aggregation across the selected window
-- GET /mood/history?range=30d|90d|365d - daily avg, weighted overall avg, prior-period avg, top emotions
-- LifeGraph component in mood.tsx replaces Pattern Radar placeholder
+**Exit criteria:** a user types "cut this into a 30s hype reel, upbeat pacing, my logo at the
+end," the agent builds a real, inspectable timeline, and the user can review/adjust it manually
+before export.
 
 ---
 
-## Phase 5 - Scale & B2B ✅
-Migrations: `000008_phase5a.up.sql`, `000009_phase5c.up.sql`, `000010_phase5g.up.sql`
+## Phase 2 — Iterative Refinement + Full NLE Parity
 
-### 5a - Therapist Sharing Mode ✅
-- `share_links` table: 32-byte random token + bcrypt-hashed 4-digit passcode, 72h TTL
-- `POST /share` (auth) → create link, returns plaintext passcode once
-- `GET /share/:token?p=xxxx` (public) → validate passcode, return anonymised view
-- Mobile: `app/share/[id].tsx` - generate link, show passcode, send via native Share sheet
-- View includes: 30-day mood arc, AI entry summaries, top emotions; NO transcripts or reflections
+**Goal:** round out FR-7 so power users don't hit a wall when they drop into manual mode; make
+the agent revise rather than restart.
 
-### 5b - Crisis → Care Bridge ✅
-- Crisis reflection screen completely redesigned: structured hotline cards (iCall, Vandrevala, 988)
-- Tap-to-call via `Linking.openURL('tel:...')`
-- "Find a therapist near you" CTA → Practo affiliate URL with UTM tracking
-- YourDOST online therapy option
-- `crisisResponse()` returns plain text, rendering is entirely in mobile
+Build tasks:
+- [ ] Follow-up refinement loop: "make the intro faster," "swap the music" → agent reads
+      current EDL + operation history, issues incremental tool calls rather than rebuilding
+      from scratch — FR-11
+- [ ] Keyframed animation UI (position/scale/rotation/opacity, easing curves) — FR-12
+- [ ] Chroma key controls (tolerance, edge feather, spill suppression) — FR-14
+- [ ] AI background removal (`apply_ai_background_removal`), GPU matting pipeline, separately
+      credited per ADR-009 — FR-15
+- [ ] Full effect stack: freeze frame, LUT/color preset, blur, vignette, split-screen/PiP, drop
+      shadow, duotone — FR-16
+- [ ] Audio mixing/ducking, volume envelopes
+- [ ] **Start Meta App Review submission in parallel** (SRD §11 note) — screencast, permissions
+      request, so it's ready by Phase 4
+- [ ] Load-test render tier scaling (NFR-6) under realistic concurrent-export volume
 
-### 5c - B2B Corporate Wellness ✅
-- `companies` + `company_members` tables (migration 000009)
-- `v_team_daily_mood` view: fully anonymised, never exposes individual identities
-- `POST /b2b/companies/:slug/join` - user self-enrolls
-- `GET /b2b/companies/:slug/mood?range=30d|90d` - admin-only aggregated mood dashboard
-- Threshold alert: `is_alerted=true` when avg_mood < 40
-
-### 5d - PDF Export ✅
-- `GET /export/pdf?period=monthly|yearly` - streams binary PDF (auth-protected)
-- Uses `go-pdf/fpdf` for pure-Go A4 generation
-- PDF structure: cover page → mood overview (stats cards + bar chart + emotion bars) → entry summaries
-- Mobile: `app/export.tsx` - period picker, `expo-file-system.downloadAsync` with auth header, `expo-sharing.shareAsync`
-- Linked from Settings → Export my data
-
-### 5e - Apple Health / Google Fit Integration ✅
-- `src/services/health.ts`: `writeMindfulSession({ startDate, endDate })`
-- iOS: HealthKit via `react-native-health`, requests `MindfulSession` write permission
-- Android: Google Fit stub (same interface, implementation pending Google Fit credentials)
-- Called from `app/processing/[id].tsx` the moment entry status=completed
-- Fails silently - health write errors never surface to the user
-
-### 5f - Clinical Validation
-- Partner with NIMHANS or AIIMS psychology department
-- 90-day study: does daily voice journaling reduce self-reported anxiety?
-- Outcome: peer-reviewed study, "clinically validated" positioning
-- (Not a software deliverable - business development track)
-
-### 5g - Therapist Dashboard API (B2B2C) ✅
-- `therapists` + `client_therapist_links` tables (migration 000010)
-- `POST /therapists/register` - therapist self-registers
-- `POST /therapists/clients/link` - link a client by UUID (client shares ID from app settings)
-- `GET /therapists/clients` - list clients with 30d avg mood + last entry date
-- `GET /therapists/clients/:id/brief` - Claude-generated 3-sentence pre-session brief
-- Brief includes: 7d avg mood, trend (improving/declining/stable), top emotions, last 5 entry summaries
-- Prompt lives in `services/prompts.go::BuildTherapistBriefPrompt`
-- **Therapist web portal** (`therapist-portal/`): Next.js 14 app (separate from mobile)
-  - `/login` - JWT auth via existing `/auth/login`
-  - `/dashboard` - client list, add by UUID, remove
-  - `/dashboard/clients/:id` - full brief with mood stats, trend icon, entry cards
-  - Stack: Next.js 14, TypeScript, Tailwind CSS, Recharts
+**Exit criteria:** manual mode has no functionality gap vs. a normal short-form NLE, and the
+agent can iterate on its own output from user notes.
 
 ---
 
-## Phase 6 - Therapy Mode ✅
-Migration: `000018_therapy_mode.up.sql`
+## Phase 3 — Reference-Video Replication
 
-Real-time AI-assisted voice/text conversation sessions. Synchronous (not worker-queued). Journal-context-aware - Claude knows the user's mood history, emotional patterns, and recent entries before the first word is spoken.
+**Goal:** hardest and least-proven capability — deliberately last. Requires legal sign-off
+before engineering starts (ADR-002, SRD §6).
 
-Positioned as: **"AI-assisted reflection session grounded in your journal history"** - not a therapy replacement.
+Blocking prerequisite: product/legal decision on the structural-pattern-only approach (SRD
+§12 open question 3) — do not begin engineering until this is resolved.
 
-Built:
-- `therapy_sessions` + `therapy_messages` tables + `therapy_session_status` ENUM (active | completed | expired | crisis_detected)
-- `internal/repositories/therapy.go` - session CRUD, message storage, context snapshot
-- `internal/services/therapy.go` - full session lifecycle (start, send message, end, expiry check, billing)
-- `buildTherapyModeSystemPrompt()` + `buildTherapyPostSessionPrompt()` in `prompts.go`
-- `internal/handlers/therapy.go` - all 6 endpoints registered in router
-- Crisis detection runs on every message (Stage 1 + Stage 2, fail-safe) per ADR-013
-- Context snapshot loaded at session start: last 5 entry summaries, top emotions, top topics, 30-day avg mood
-- Session hard-cap 1 hour enforced server-side via `expires_at` per ADR-012
-- Audio deleted after transcription per ADR-005
-- Mobile: `app/therapy/index.tsx`, `app/therapy/session.tsx`, `app/therapy/summary/[id].tsx`
-- All 6 therapy API functions in `src/api/client.ts`, all 11 therapy types in `src/types/index.ts`
-- Billing: first session free; Pro plan 1/month included, extras at ₹299 member price; ₹499/session standalone (402 returned when no credits) - see docs/PRICING.md
+Build tasks (post sign-off):
+- [ ] Reference-analyzer pipeline in ML sidecar reusing the Phase 0/1 understanding pipelines
+      against a reference video fetched via official platform metadata only
+- [ ] Structural profile extraction: cut timing offsets, pacing curve, text-overlay timing
+      pattern, transition types
+- [ ] `reference_profiles` storage — structure only, source media never persisted (ADR-002)
+- [ ] Agent tool input: apply a `reference_profile_id` as a structural brief, same tool set as
+      Phase 1
+- [ ] Legal review of the actual shipped extraction boundary before general availability
 
-**All Phase 6 features shipped.** Voice input and TTS voice output are fully implemented
-(Azure Speech since 2026-06-11, with OpenAI TTS as fallback - see Phase 8b voice table).
-
-### Cost Per Session (text mode)
-| | |
-|---|---|
-| Claude Sonnet with prompt caching | ~$0.70 |
-| Whisper (if voice enabled) | ~$0.18 |
-| **Total (text only)** | **~$0.70** |
-
-Gross margin at ₹499 (text mode): ~88%.
+**Exit criteria:** a user pastes a reference link, the system proposes a structurally-similar
+edit of the user's *own* footage and audio — verified to never touch the reference's actual
+media.
 
 ---
 
-## Phase 7 - Longitudinal Intelligence ✅
-Migrations: `000011_monetization.up.sql`, `000013_guided_journeys.up.sql`, `000014_year_in_review.up.sql`, `000015_life_chapters.up.sql`, `000016_dream_decoder.up.sql`, `000017_relationship_map.up.sql`
+## Phase 4 — Direct Publishing + Scale
 
-Features built beyond the original roadmap phases:
+**Goal:** depends on Meta's review lead time (started in Phase 2); optimize render cost/perf;
+expand preset library.
 
-### 7a - Subscription & Billing API ✅
-- `plan TEXT` + `plan_expires_at TIMESTAMPTZ` columns added to `users`
-- `GET /billing/plan` - returns current plan + all plan limits; mobile reads this on Settings screen
-- `POST /billing/upgrade` - sets plan (stub in dev; in prod verifies an In-App Purchase with the store server-side — see LAUNCH_CHECKLIST §1)
-- Plan gating enforced in handlers: `mood/history`, `reviews/weekly`, `reviews/annual`, `share`, `export/pdf`
+Build tasks:
+- [ ] Instagram Graph API integration: Business-account + Facebook Page connection flow
+- [ ] Container-based publish flow: create container → poll status → publish (async, per §9)
+- [ ] Respect the 100 posts/24h cap; validate current duration/size limits against live docs
+      at build time (SRD §9 — these figures shift)
+- [ ] Cost/perf optimization pass on the render tier (encoding presets, worker autoscaling
+      tuning, GPU utilization for AI-cutout jobs)
+- [ ] Expanded, actively-curated preset library (ADR-006's data-driven design pays off here —
+      this should be a content/product cadence, not an engineering one)
 
-### 7b - Guided Journeys ✅
-- `journey_templates` + `journey_sessions` + `journey_steps` tables (migration 000013)
-- Seeded templates: Stress Relief, Gratitude Practice, Decision Clarity, Grief Processing, Self-Compassion
-- `GET /journeys` - list templates; `POST /journeys/:id/start` - create session
-- `GET /journeys/sessions`, `GET /journeys/sessions/:id` - session state + step prompts
-- `POST /journeys/sessions/:id/advance` - submit entry for current step, advance to next
-- Mobile: `app/journeys.tsx` (list + active sessions) and `app/journeys/[sessionId].tsx` (step view)
-
-### 7c - Annual Year in Review ✅
-- `annual_reviews` table (migration 000014); auto-scheduled yearly for each user
-- Claude generates a narrative + top emotions + top topics + monthly mood arc (JSONB)
-- `GET /reviews/annual/latest` and `GET /reviews/annual` - requires Plus or higher
-- Displayed in `app/(tabs)/mood.tsx` below the Life Graph
-
-### 7d - Life Chapters ✅
-- `life_chapters` table (migration 000015) - user-defined named time periods with start/end dates
-- `GET /chapters`, `POST /chapters`, `GET /chapters/:id`, `PUT /chapters/:id`, `DELETE /chapters/:id`
-- `GET /chapters/:id/detail` - enriched with entry count, avg mood, top emotions, daily mood arc
-- `POST /chapters/:id/summarize` - generates Claude narrative for the chapter period; stored in `summary` column
-
-### 7e - Relationship Map ✅
-- `people` + `person_mentions` tables (migration 000017) - extracted automatically from entry transcripts by Claude
+**Exit criteria:** a user can publish directly to their connected Instagram account from
+within the app, and render/AI cost per edit is tracked and within the bounds set by NFR-2.
 
 ---
 
-## Phase 8 - Enhanced Therapy Mode ✅
-Migrations: `000020_therapy_personas.up.sql`
+## Open Questions Carried From the SRD (§12) — Resolve Before Locking Further Scope
 
-Upgrades Therapy Mode (Phase 6) with four AI personas, session memory, graceful wind-down, and layered crisis handling.
-
-### 8a - DB Schema + Models ✅
-- `persona TEXT NOT NULL DEFAULT 'comforting'` added to `therapy_sessions` (migration 000020)
-- `crisis_warnings INT NOT NULL DEFAULT 0` added to `therapy_sessions` (migration 000020)
-- `TherapyContextSnapshot` carries `PastSessionSummaries []string` (last 3 post-session summaries, fetched at session start)
-- `TherapySession` model + repo interface updated with all new fields
-
-### 8b - Therapist Personas ✅
-Four personas, each with a distinct system prompt and mapped TTS voice.
-Azure Speech voices (empathetic SSML styles; Hindi voices for Hindi turns);
-OpenAI voices remain as fallback when `AZURE_TTS_KEY` is unset:
-
-| Persona | Character | Azure voice (EN) · style | Azure voice (HI) | OpenAI fallback |
-|---|---|---|---|---|
-| `comforting` | Warm, validating, gentle - focuses on feelings first | `en-US-JennyNeural` · empathetic | `hi-IN-SwaraNeural` | `nova` |
-| `rational` | Logical, structured, Socratic - facts before feelings | `en-US-BrandonNeural` · calm | `hi-IN-MadhurNeural` | `onyx` |
-| `cbt` | CBT-informed - identifies thought patterns, challenges distortions | `en-US-AriaNeural` · chat | `hi-IN-SwaraNeural` | `alloy` |
-| `mindful` | Grounding, present-moment, breath-aware | `en-US-SaraNeural` · gentle | `hi-IN-SwaraNeural` | `shimmer` |
-
-`AZURE_TTS_USE_HD=true` switches to per-persona DragonHD multilingual voices (EN+HI+Hinglish in one voice, emotion auto-detected):
-
-| Persona | DragonHD voice (EN) | DragonHD voice (Indian/Hindi) |
-|---|---|---|
-| `comforting` | `en-US-Jenny:DragonHDLatestNeural` | `en-IN-Diya:DragonHDLatestNeural` |
-| `rational` | `en-US-Andrew2:DragonHDLatestNeural` | `en-IN-Arjun:DragonHDLatestNeural` |
-| `cbt` | `en-US-Aria:DragonHDLatestNeural` | `en-IN-Diya:DragonHDLatestNeural` |
-| `mindful` | `en-US-Serena:DragonHDLatestNeural` | `en-IN-Diya:DragonHDLatestNeural` |
-
-`AZURE_TTS_VOICE_OVERRIDE` forces a single voice for all personas/languages and wins over `USE_HD`.
-
-**Voice language preference:** `users.voice_language` (migration 000027, `auto | english | hindi`),
-exposed on GET/PUT `/me`, picker in mobile Settings → Therapy. Snapshotted into
-`TherapyContextSnapshot.voice_language` at session start.
-
-- `buildPersonaBlock()` dispatches to 4 persona-specific blocks in `prompts.go`
-- `POST /therapy/sessions` accepts `persona` field (defaults to `comforting`)
-- Persona stored in `therapy_sessions.persona`; used on every turn
-
-### 8c - Session Continuity ✅
-- At session start, last 3 completed session `post_session_summary` values fetched via `PastCompletedSummaries`
-- Injected into `TherapyContextSnapshot.PastSessionSummaries` (frozen at session start — ADR-016)
-- System prompt includes a `MEMORY FROM PAST SESSIONS` block when summaries are present
-- Snapshot is read-only for the duration of the session; live journal changes don't affect it
-
-### 8d - Graceful Wind-Down ✅
-- `buildWindDownInstruction(timeRemainingSec)` returns time-aware instruction injected into every `SendMessage` call
-- When `timeRemainingSec < 600` (10 min): prompt instructs Claude to begin natural close
-- When `timeRemainingSec < 120` (2 min): prompt instructs Claude to wrap up in this turn
-- `time_remaining_sec` returned in every `session_state` response
-
-### 8e - Layered Crisis Handling ✅
-Two-stage behaviour per ADR-014:
-1. **Stage 1 (first detection, `crisis_warnings = 0`):** `handleCrisis()` calls `buildDeEscalationPrompt()` → Claude sends grounding response; session stays active; `crisis_warnings` incremented to 1. If Claude unreachable during de-escalation → hard-stop immediately (fail-safe).
-2. **Stage 2 (`crisis_warnings >= 1` or Claude unreachable on Stage 1):** `hardStopCrisis()` sets `status = crisis_detected`, returns crisis helplines, closes session permanently.
-
-### 8f - Onboarding Gate: Journal vs Therapy ✅
-- Step 4 of onboarding: "How would you like to begin?" screen with Journal and Therapy cards
-- Journal → existing record flow; Therapy → persona picker → POST /therapy/sessions
-
----
-
-## UX Polish ✅
-Migration: `000021_age_range.up.sql`
-
-Incremental UX improvements shipped outside phase gates.
-
-### Age Range Collection ✅
-- Optional `age_range` column on `users` table (CHECK constraint: `under_18 | 18_24 | 25_34 | 35_44 | 45_plus`)
-- Collected as step 3 of onboarding between the name step and the Journal/Therapy gate
-- Displayed as a tap-to-select list; tapping a selected range deselects it (skip support without a separate button)
-- Button label changes to "Skip" when nothing selected, "Continue" when a range is selected
-- Exposed on `GET /me` and accepted on `PUT /me` with enum validation (400 on invalid value)
-- Used for internal analytics cohorts; never shown in AI prompts or reflections
-- `AgeRange` type added to `src/types/index.ts`; `updateMe` in `src/api/client.ts` accepts the field
-
-### Settings - Profile Modal ✅
-- Profile card in Settings now shows `"N entries · Plan name"` instead of email address
-- Card is a `TouchableOpacity` with a `›` chevron; tapping opens a bottom-sheet profile modal
-- Modal displays: avatar with initials, display name, email, full name, and age range ("Not set" in muted text if absent)
-- "Change email address" row → Alert directing user to support@dreamlog.app
-- Consistent with existing modal patterns (BlurView + sheet)
-
-### Greeting Splash ✅ → Brand Splash (Breath Line) ✅ (2026-07-16)
-- Replaced by `src/components/BrandSplash.tsx`: the Breath Line brand mark draws itself
-  (trembling line steadies, amber dot settles), "ode" rises above it, and for a returning
-  authenticated user "Hello, [name]" fades in beneath as the closing beat
-- Shown on every cold start for any user not being routed to onboarding (returning guests
-  get the mark without the greeting line); skipped entirely in E2E builds
-- Uses theme tokens (`colors.brand` line, `colors.purple400` dot) so the mark follows the
-  user's goal palette; `pointerEvents="none"` so it never blocks interaction
-- Honors reduce-motion (static lockup, short hold); total ~3.3s (~3.8s with greeting)
-- Wired in `app/_layout.tsx` where the old `GreetingOverlay` lived; still uses
-  `preferred_name` over `name`
-- Design source: "Ode — The Breath Line" artifact (logo spec, icon crops, all surfaces)
-
-### Brand rollout: icon, boot splash, typography ✅ (2026-07-16)
-- **App icon** replaced with the Breath Line icon crop (amber on espresso `#18150F`):
-  `assets/icon.png` (iOS/expo), Android mipmaps (`ic_launcher`, `ic_launcher_round`,
-  adaptive `ic_launcher_foreground`) regenerated at all densities
-- **Native boot splash** replaced: `assets/splash.png` (iOS) + Android 12
-  `splashscreen_logo` drawables now show the static mark; all `#0f0c1e` purple grounds
-  (app.json, colors.xml, styles.xml, fallback views) moved to espresso `#18150F`
-- ⚠️ Icon + native splash require a new `eas build` — they do not ship via OTA
-- **Typography aligned with the website**: Cormorant Garamond → **Erode** (Fontshare TTFs
-  bundled in `assets/fonts/`, weights 300/400/500/600) and Nunito → **Hanken Grotesk**
-  (`@expo-google-fonts/hanken-grotesk`, weights 300/400/600/700). All font identifiers
-  renamed (`Erode_*`, `HankenGrotesk_*`); old font packages removed; ships via OTA
-
-### Therapy Session Screen - Voice-First Redesign ✅
-- Screen rebuilt to mirror the journal record screen aesthetic: pulsating mic orb as the primary UI element
-- `SessionOrb` (160px): idle breathing pulse (1.03x), strong pulse + glow + red tint while recording, `ActivityIndicator` overlay while waiting for AI response
-- `Waveform` component (9 animated bars with staggered delays) shown while recording - matches `record.tsx` pattern
-- Dual input modes controlled by local state:
-  - **Voice mode** (default): header with persona/timer/End button; message scroll limited to `maxHeight: 38%` above orb; "Chat" button opens text mode
-  - **Text mode**: full-height chat list, keyboard-aware text input + send; auto-returns to voice after send
-- Crisis and session-ended states preserved from original implementation
-
-### Therapy Pricing Screen ✅ (`app/therapy/pricing.tsx`)
-- New dedicated screen for therapy session purchase options: Single, 5-Pack, 12-Pack, Pro plan
-- Currency auto-detected via `detectAndCacheRegion()` on mount - same pattern as `app/upgrade.tsx`; no manual toggle
-- Shows `ActivityIndicator` while region is loading, then renders prices in the detected currency (INR for India, USD elsewhere)
-- `OptionCard` component: badge, title, subtitle, price, per-session breakdown, saving badge, feature checklist, CTA
-- Persona chip horizontal scroll to preview companion styles before purchasing
-- "Every session includes" info box + safety disclaimer at bottom
-- Pro CTA → `app/upgrade.tsx`; session pack CTAs → `app/therapy/persona-picker.tsx`
-
-### Therapy Index Screen - Hero Redesign ✅ (`app/therapy/index.tsx`)
-- Complete redesign replacing the minimal "Start a Session" landing with a rich hero screen
-- `AmbientGlow` pulsating blob behind the hero (position absolute, does not scroll with content)
-- Hero: small-caps eyebrow label, 38px `CormorantGaramond_300Light` heading, supporting copy
-- Feature chip strip: 5 horizontal scroll pills (Voice or text, Up to 60 min, Journal-aware AI, Post-session summary, Crisis detection)
-- Active session resume banner: shown only when a session has `status === 'active'`; taps straight into that session
-- Companion styles preview: horizontal scroll of 4 persona cards (emoji, name, tagline)
-- Stats bar: total sessions / total turns / completed count; hidden when user has no session history
-- `SessionCard` redesign: left accent bar (brand color = active, muted = otherwise), status badge, persona emoji + name, date, 2-line summary, turn count + duration meta
-
-### Therapy - 402 Credit Redirect ✅
-- When `POST /therapy/sessions` returns 402 (no session credits), `app/therapy/persona-picker.tsx` now calls `router.replace('/therapy/pricing')` instead of showing an Alert
-- User lands directly on the pricing screen where they can purchase a session pack or upgrade to Pro
-
-### Home Starter Prompt Card ✅ (2026-07-14)
-- Personalized "a place to start" card on the home screen — question + one-line why, derived **client-side** from the latest completed analysis (no new API, no AI cost): `connection_insight` → `morning_nudge` → first topic fallback
-- Returning after 7+ days gets a gentle low-bar prompt instead of old details; crisis entries and new users fall back to a generic starter
-- Tapping opens the record screen with Process mode preselected and the prompt shown as the tagline (`/record?mode=processing&prompt=…`)
-
-### Therapy - Narrated Session Opening ✅ (2026-07-14)
-- When past session summaries exist in the context snapshot, the therapy system prompt now instructs Claude to pick up the thread from the most recent session in its **first reply only** ("Last time we talked about…"), acknowledging long gaps gently and never with guilt (`prompts.go`, SESSION OPENING block)
-- Makes the existing ADR-016 memory snapshot *felt* by the user instead of silently informing responses
-
----
-
-## Store Launch Prep 🚧
-Tracking doc: `docs/LAUNCH_CHECKLIST.md` (single source of truth for everything left before launch)
-
-One codebase ships to both stores via EAS — no separate iOS app. Shared `version` in
-`mobile/app.json`; per-platform build numbers auto-incremented remotely by EAS.
-
-### Shipped 2026-06-11
-- **Push notifications fixed end-to-end** (were silently dead on both platforms):
-  - Backend `services/fcm.go`: real OAuth token exchange via `golang.org/x/oauth2/google`
-    (was a stub that always errored) + unit tests
-  - Mobile: `@react-native-firebase/app` + `messaging` installed; `src/services/push.ts`
-    registers the FCM token on auth (`POST /devices`), handles Android 13 permission +
-    token rotation; fail-silent
-  - Requires a new native build (`eas build`) — push does not work in Expo Go or via OTA update
-- **Sign in with Apple** (App Store Guideline 4.8): native button on auth screen (iOS only),
-  via Supabase `signInWithIdToken`; `ios.usesAppleSignIn` set
-- **iOS build config**: `ITSAppUsesNonExemptEncryption=false`, static frameworks
-  (`expo-build-properties`), `eas.json` dev profile now points at Railway (not localhost)
-- **Makefile release targets**: `mobile-build-*-ios`, `mobile-submit-android/ios`,
-  `mobile-device-ios`, `mobile-versions`
-- **Demo/tester account** created in production Supabase (credentials in LAUNCH_CHECKLIST §2d)
-
-### Remaining (needs owner accounts — see LAUNCH_CHECKLIST §1, §2b, §2c)
-- Apple Developer enrollment → APNs key, `GoogleService-Info.plist` (iOS builds fail without it),
-  iOS OAuth client for Google Sign-In, Supabase Apple provider
-- IAP store setup: create the 4 consumable products + set verification secrets
-  (code shipped 2026-07-13: `expo-iap` client + server-side receipt verification;
-  Stripe removed — see LAUNCH_CHECKLIST §1)
-- Privacy policy, store listings, data-safety forms, Sentry/uptime monitoring, CI race-detector gate
-
----
-
-## Monetization Tiers
-
-Canonical pricing, unit economics, and decisions log: **docs/PRICING.md** (finalized 2026-06-11).
-
-```
-Free
-  10 entries/month | basic reflection | 7-day mood chart | 3-turn follow-up
-
-Ode+ (the complete journal) - ₹249/month India | $5.99/month Global
-  Unlimited entries | Hindi support | Life Graph | Weekly + Annual Reviews
-  All prompt modes | PDF export | Apple Health sync
-  Streak freeze | Therapist share (5/month)
-
-Ode Pro (journal + therapy) - ₹499/month India | $9.99/month Global
-  Everything in Plus | 1 Therapy Session included/month
-  Extra sessions at member price (₹299 / $4.99)
-  Unlimited therapist share | Priority processing
-
-Therapy Session - ₹499 / $7.99 standalone (pay-per-use, any plan)
-  Journal-context-aware AI conversation | Up to 1 hour
-  Voice or text input | Optional AI voice output
-  Post-session summary | Crisis detection active
-
-B2B Wellness - ₹199/employee/month (min 50 employees)
-  All Pro features | HR dashboard | Monthly wellness report
-```
-
----
-
-## Phase 9 - Therapist Workspace ✅
-Migration: `000034_therapist_notes.up.sql` · Full doc: `docs/THERAPIST_PORTAL.md`
-
-Makes Ode a therapist's daily practice tool - in the app and the web portal - for
-their own offline clients, not just linked app users.
-
-Built:
-- **Login pill** on the mobile auth screen ("For me" / "I'm a therapist"); therapists land
-  on the workspace, get a "My journal →" button (full user product included), and normal
-  users never see therapist surfaces (`GET /therapists/me` 404-gates routing)
-- **External clients**: therapist-owned client records (name encrypted at rest), CRUD +
-  archive, cascade-delete of all notes
-- **Photo-of-notes OCR**: presign → PUT to R2 → `NoteOCRWorker` runs Claude vision →
-  editable bullet list; photo deleted immediately after extraction (ADR-019); typed-notes
-  path for no-photo sessions; per-session status polling like the entry pipeline
-- **AI session summary**: on-demand 3-5 sentence professional recap; client identity never
-  sent to the AI; stored encrypted
-- **Envelope encryption** (ADR-017): per-therapist AES-256-GCM data keys wrapped by
-  `MASTER_ENCRYPTION_KEY`; DB holds only ciphertext; explicitly NOT end-to-end
-- **No crisis screening on notes** (ADR-018)
-- **Consent layer**: user ToS checkbox at signup + `/accept-terms` gate for OAuth and
-  version bumps (`users.tos_accepted_at/tos_version`); therapist client-data consent
-  enforced server-side before any client/note creation
-- **Dashboard metrics**: clients, sessions this week/month/total, per-client history
-- **Web portal parity**: `/dashboard/notes` in `therapist-portal/` (upload, edit, summarize)
-- Mobile: `app/therapist/{index,register,clients,add-session}.tsx`,
-  `app/therapist/client/[id].tsx`, `app/therapist/session/[id].tsx`, `app/accept-terms.tsx`
-- Tests: crypto round-trip/tamper, ownership isolation, consent gating, OCR worker
-  (photo deleted on success not failure, DLQ, orphan cleanup), no-plaintext-at-rest
+1. Primary v1 user: solo creators vs. agencies/brand teams — changes acceptable "approve every
+   step" friction in the agent loop.
+2. Acceptable cost-per-edit (compute + AI inference) and whether the business model supports it
+   at expected render volume.
+3. Legal appetite for the Phase 3 structural-pattern-only approach, or does reference
+   replication need to be scoped differently (e.g., "describe the style" instead of "paste a
+   link")?
+4. Is direct Instagram publishing needed at launch, or is export-and-manually-post acceptable
+   for v1 (saves 2-4+ weeks of Meta App Review lead time)?

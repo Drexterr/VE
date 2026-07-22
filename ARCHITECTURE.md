@@ -1,621 +1,370 @@
-# Ode Architecture
+# Reels AI Editor — Architecture
 
 ## System Overview
 
-Ode is a voice journaling app. The core pipeline: user speaks → audio uploaded to object storage → worker transcribes → AI analyzes → reflection stored → mobile displays.
+An AI-controlled video editor for Instagram Reels. The core idea (SRD §5, §7): the AI agent
+never touches pixels. It calls structured tools that mutate an **Edit Decision List (EDL)** —
+a versioned JSON document describing the timeline. A separate render engine turns the EDL into
+an actual video. This is what keeps every AI edit visible, undoable, and human-adjustable
+(FR-4, FR-10, NFR-3).
 
-Two independent runtimes:
-- **API** (`cmd/api`) - HTTP server, handles all client requests, runs DB migrations on startup
-- **Worker** (`cmd/worker`) - long-running process, BRPOPs jobs from Redis, runs the transcription + AI pipeline
+Three runtimes, one shared Postgres + Redis + S3-compatible object store:
 
-They share the same PostgreSQL DB and Redis instance but have no direct code dependency on each other - only through the queue.
+- **`apps/web`** — Next.js/React. The timeline UI (multi-track scrubbing, drag-trim, waveform
+  display) and the chat-style prompt interface for the agent. Reads/writes the EDL through the API.
+- **`apps/api`** — Node/TypeScript. Owns projects, media, the EDL data model, the agent
+  tool-calling loop, presets, render job orchestration, and (Phase 4) publishing. This is where
+  the EDL schema is defined and validated — the single source of truth for "what a timeline is."
+- **`services/ml`** — Python FastAPI. Owns footage *understanding*: ASR, shot/scene detection,
+  beat/tempo detection, visual tagging, face/object detection + tracking, and (Phase 3) reference-
+  video structural analysis. Python because this is where the mature libraries live
+  (faster-whisper, PySceneDetect, librosa, mediapipe/insightface) — there is no reason to
+  reimplement any of this in TypeScript.
+
+Render workers live in `apps/api` (TypeScript, FFmpeg-driven) rather than in the ML sidecar,
+because rendering operates directly on the EDL — a TS-native structure — not on raw ML output.
+Understanding produces metadata; the API turns metadata + prompts into an EDL; render turns an
+EDL into pixels. Three distinct jobs, three distinct places they live.
+
+They share Postgres and Redis but have no direct code dependency on each other — only through
+HTTP (agent → ML sidecar for on-demand analysis calls, if any) and the job queue.
 
 ---
 
-## Request Flow (Happy Path)
+## Request Flow (Happy Path: Prompt-Driven Auto-Edit)
 
 ```
-Mobile
+Web
   │
-  ├─ POST /entries/presign
-  │     ← { upload_url, audio_key }           # pre-signed PUT URL, no backend bandwidth
+  ├─ POST /projects
+  │     ← { id }
   │
-  ├─ PUT audio → MinIO/R2 (direct, bypasses backend)
+  ├─ POST /media/presign { project_id, filename }
+  │     ← { upload_url, media_key }             # pre-signed PUT, no backend bandwidth
   │
-  ├─ POST /entries { audio_key, duration_sec }
-  │     backend: INSERT entries (status=pending), LPUSH job to Redis
+  ├─ PUT media → S3/R2 (direct, bypasses backend)
+  │
+  ├─ POST /media { project_id, media_key, duration_sec }
+  │     api: INSERT media (status=pending), enqueue `ingest` job (BullMQ, Redis)
   │     ← { id, status: "pending" }
   │
-  │   [Worker picks up job via BRPOP]
-  │     → Whisper transcribe audio
-  │     → Update entry: transcript, status=processing
-  │     → Stage 1 crisis: keyword match (<1 ms)
-  │     → Stage 2 crisis: Claude yes/no if ambiguous (~1 s)
-  │     → If crisis: store is_crisis=true, skip reflection, send crisis response
-  │     → Context builder: fetch last 5 completed entries for this user
-  │     → Claude AnalyzeEntry: structured JSON reflection
-  │     → INSERT entry_analysis (mood_score, emotional_tone, topics, key_quotes, reflection, morning_nudge)
-  │     → Update entry: status=completed
-  │     → Schedule morning nudge (INSERT nudges, scheduled_at = user's local 8 AM next day)
-  │     → DELETE audio from storage
+  │   [ML sidecar consumes `ingest` job]
+  │     → download media from storage
+  │     → faster-whisper transcription (word-level timestamps)
+  │     → PySceneDetect shot/scene boundaries
+  │     → visual tagging (talking head / action / b-roll / static)
+  │     → librosa beat/tempo grid if audio track present
+  │     → face/object detection + IOU tracking (subject positions per frame range)
+  │     → POST /media/:id/analysis (structured JSON) → api: UPDATE media status=ready
   │
-  ├─ GET /entries/:id (polls until status=completed)
+  ├─ GET /media/:id (poll until status=ready)
   │
-  ├─ GET /entries/:id/analysis
-  │     ← { reflection, mood_score, emotional_tone, topics, key_quotes, morning_nudge }
+  ├─ POST /projects/:id/edits { prompt }
+  │     api: builds agent context (project media_analysis rows + current EDL + prompt)
+  │       → Claude tool-calling loop (see "Agent Loop" below)
+  │       → each tool call validated against EDL schema, applied, logged to edl_operations
+  │       → INSERT edl_versions (new immutable snapshot), UPDATE projects.current_edl_version_id
+  │     ← { edl_version_id, operations: [{tool, args, reasoning}], edl }
   │
-  ├─ POST /entries/:id/conversation    # creates Conversation row if not exists
+  ├─ GET /projects/:id/edl                       # timeline UI reads current state
   │
-  └─ POST /conversations/:id/messages  # up to 3 user turns, then is_closed=true
+  ├─ PATCH /projects/:id/edl { operations }       # manual edits — SAME mutation path as the agent
+  │     (drag-trim, add transition, etc. in the timeline UI all become the same tool calls
+  │      the agent uses — see ADR-010)
+  │
+  ├─ POST /projects/:id/renders { export_settings }
+  │     api: INSERT render_jobs (status=queued), enqueue `render` job
+  │     ← { id, status: "queued" }
+  │
+  │   [Render worker consumes `render` job, apps/api]
+  │     → resolve edl_version → build FFmpeg filter graph (clips, transitions, text,
+  │       captions, color, keyframed transforms, chroma key, speed ramps)
+  │     → render, mux, encode to Reels spec (9:16, correct bitrate/duration)
+  │     → upload output to storage → UPDATE render_jobs status=completed, output_key
+  │
+  ├─ GET /renders/:id (poll until completed)
+  │
+  └─ GET /renders/:id/download                    # v1: export only, no direct publish (§9)
 ```
 
 ---
 
-## Backend Layer Map
+## Reference-Video Replication Flow (Phase 3 — see ADR-002)
 
 ```
-cmd/api/main.go
-  └─ config.Load()
-  └─ DB connect + migrate
-  └─ Redis connect
-  └─ Storage client init
-  └─ handlers.SetupRouter(deps) → gin.Engine
+Web
+  ├─ POST /reference-profiles { url }
+  │     api: fetch official platform oEmbed/API metadata only — never scrape/download the video
+  │     → enqueue `reference-analysis` job
+  │
+  │   [ML sidecar]
+  │     → run the SAME understanding pipelines against the reference (shot lengths, cut timing
+  │       relative to beat, text-overlay in/out timing, transition types, pacing curve)
+  │     → output an abstracted structural profile (offsets and curves, not frames/audio)
+  │     → discard the source media entirely — it is never written to our storage
+  │
+  ├─ INSERT reference_profiles (style data only, no media_key, no audio)
+  │
+  └─ POST /projects/:id/edits { reference_profile_id }
+        → agent applies the structural pattern to the user's own media via the same tool set
+```
 
-cmd/worker/main.go
-  └─ config.Load()
-  └─ DB connect
-  └─ Redis connect
-  └─ Storage client init
-  └─ go nudge_scheduler.Run()       # goroutine, polls every 60s
-  └─ worker.Run()                   # blocks on BRPOP
+If this boundary can't be met for a given URL (no official metadata endpoint, platform blocks
+it), the feature must fail closed — do not fall back to scraping. See ADR-002.
 
-internal/handlers/router.go         # ALL dependency injection happens here
-  └─ wires repos + services → handlers
-  └─ registers all routes with middleware
+---
 
-internal/handlers/router.go         # ALL DI wiring + route registration (single source)
-internal/handlers/entries.go        # entry CRUD + presign
-internal/handlers/analysis.go       # analysis, timeline, search
-internal/handlers/conversations.go  # follow-up conversations
-internal/handlers/users.go          # /me GET/PUT
-internal/handlers/auth.go           # /auth/register, /auth/login
-internal/handlers/billing.go        # /billing/plan, /billing/upgrade
-internal/handlers/weekly_reviews.go # /reviews/weekly
-internal/handlers/year_in_review.go # /reviews/annual (Plus+ only)
-internal/handlers/insight.go        # /insights/card, /insights/share
-internal/handlers/share.go          # /share CRUD + public view
-internal/handlers/export.go         # /export/pdf (Plus+ only)
-internal/handlers/b2b.go            # /b2b/companies
-internal/handlers/therapist.go      # /therapists dashboard API
-internal/handlers/journey.go        # /journeys templates + sessions
-internal/handlers/life_chapters.go  # /chapters CRUD + summarize
-internal/handlers/relationships.go  # /relationships map
-internal/handlers/therapy.go        # /therapy/sessions (Phase 6)
-internal/services/*.go              # all business logic lives here
-internal/repositories/*.go          # all DB queries (pgx/v5), no logic
-internal/workers/transcription.go   # full pipeline orchestration (calls services)
-internal/workers/nudge_scheduler.go # polls nudges table, calls fcm service
-internal/models/*.go                # plain Go structs, no methods
-internal/middleware/*.go            # auth, cors, logging, error formatting
-migrations/*.sql                    # golang-migrate, auto-run on API startup (18 migrations)
-pkg/queue/redis.go                  # LPUSH / BRPOP wrapper
-pkg/storage/s3.go                   # S3-compatible client (MinIO dev, R2 prod)
-pkg/apierr/errors.go                # typed API errors
+## Service Layer Map
+
+```
+apps/api/src/
+  server.ts
+  config/                        # env loading, one place, per ADR-pattern below
+  routes/
+    projects.ts  media.ts  edl.ts  agent.ts  renders.ts  presets.ts  publish.ts (Phase 4)
+  services/
+    agent/                       # tool-calling loop, tool implementations, prompt builders
+      loop.ts  tools.ts  prompts.ts
+    edl/                         # EDL schema, validation, mutation engine, versioning
+      schema.ts  mutate.ts  operations.ts
+    render/                      # EDL → FFmpeg filter graph compiler
+      compile.ts  ffmpeg.ts
+    presets/                     # data-driven preset library (NFR-7)
+    reference/                   # Phase 3 structural extraction orchestration
+    credits.ts                   # cost tracking / ledger (NFR-2)
+  repositories/                  # Postgres queries (pg / drizzle), no business logic
+  queue/                         # BullMQ producers + queue names
+  workers/
+    render-worker.ts             # consumes `render` queue
+    ingest-callback.ts           # receives ML sidecar analysis callback
+  middleware/                    # auth, error formatting, request logging
+  models/                        # zod schemas / types shared with the EDL package
+
+packages/edl-schema/             # EDL type + zod schema, imported by api AND web
+  index.ts
+
+services/ml/
+  main.py                        # FastAPI app
+  pipelines/
+    asr.py                       # faster-whisper
+    scenes.py                    # PySceneDetect
+    beats.py                     # librosa
+    vision_tags.py               # talking-head / action / b-roll / static classifier
+    faces.py                     # mediapipe/insightface detection + simple tracker
+    reference_structure.py       # Phase 3
+  queue/                         # Redis consumer for `ingest` / `reference-analysis` jobs
+  callback.py                    # POSTs results back to apps/api
+
+apps/web/
+  app/projects/[id]/             # project workspace: media library, prompt bar, timeline
+  components/timeline/           # multi-track canvas editor, waveform, drag-trim
+  lib/edl-client.ts              # typed client over /projects/:id/edl using packages/edl-schema
 ```
 
 ---
 
-## Database Schema
+## The EDL (Edit Decision List)
+
+The single most important data structure in the system (SRD §5.4). Every agent action and every
+manual edit is a mutation of this document — nothing else is a legitimate way to change the
+timeline.
+
+```ts
+type EDL = {
+  version: number
+  tracks: Track[]
+  export: { aspect_ratio: "9:16"; duration_hint_sec?: number }
+}
+
+type Track = {
+  id: string
+  kind: "video" | "audio" | "text" | "caption"
+  clips: Clip[]
+}
+
+type Clip = {
+  id: string
+  media_id: string | null          // null for text/caption-only clips
+  in_point_sec: number
+  out_point_sec: number
+  start_time_sec: number           // position on the track
+  effects: Effect[]                // speed ramp, freeze, LUT, blur, vignette, split-screen, duotone
+  transitions?: { in?: Transition; out?: Transition }
+  keyframes: Keyframe[]            // position/scale/rotation/opacity over time (FR-12)
+  subject_track?: SubjectTrackRef  // locks zoom/crop to a detected face/object (FR-13)
+  chroma_key?: ChromaKeySettings   // FR-14
+  ai_cutout?: AICutoutSettings     // FR-15, separately costed — see ADR-009
+  text?: TextOverlaySettings
+}
+```
+
+- **`edl_versions`** — append-only, immutable snapshots. `projects.current_edl_version_id`
+  points at the live one. This is what makes FR-10 (revertible history) free: reverting is
+  just repointing the current-version pointer.
+- **`edl_operations`** — one row per tool call (agent or manual), storing `{tool, args,
+  reasoning, actor}`. This is what makes NFR-3 (transparency — "why did the agent make this
+  cut") queryable rather than reconstructed after the fact.
+
+---
+
+## Agent Tool-Calling Loop
+
+Given a prompt, a preset, or a reference profile plus the project's `media_analysis` rows and
+current EDL, the agent (Claude) plans a sequence of tool calls (SRD §7's tool set:
+`add_clip_to_timeline`, `trim_clip`, `add_transition`, `add_text_overlay`, `add_caption_track`,
+`apply_color_grade`, `add_audio_track`, `sync_cuts_to_beat`, `apply_preset`, `set_pacing_curve`,
+`add_keyframe`, `track_subject`, `apply_chroma_key`, `apply_ai_background_removal`,
+`apply_speed_ramp`, `render_preview`, `render_final`).
+
+Loop, per turn:
+1. Build system prompt (tool definitions, EDL schema, transparency requirement) + user prompt
+   (footage metadata, current EDL, the user's instruction).
+2. Claude returns tool calls.
+3. Each tool call is validated against the EDL schema (`packages/edl-schema`) *before*
+   application — malformed calls are rejected back to the model, never partially applied.
+4. Valid calls mutate a working copy of the EDL; each is logged to `edl_operations` with the
+   model's stated reasoning.
+5. On `render_preview` / loop end: commit a new `edl_versions` row, return to the user.
+
+This loop runs synchronously in the API request handler (the user is watching, like Ode's
+therapy-mode reasoning in ADR-011 of that project) — it is not queued through Redis. Only
+rendering and ingestion, which are genuinely long-running and non-interactive, go through the
+job queue.
+
+---
+
+## Render Engine
+
+FFmpeg-driven worker pool (`apps/api/src/workers/render-worker.ts`), horizontally scalable
+(NFR-6) via the `render` BullMQ queue — independent of the API/web tier. The EDL compiler
+(`services/render/compile.ts`) turns an `edl_versions` snapshot into an FFmpeg filter graph:
+clip trims/concat, transitions, text/caption burn-in, color grade LUTs, keyframed transforms
+(zoom/pan/rotate/opacity), chroma key, speed ramps, and final encode to Reels spec (9:16,
+correct bitrate, duration limits per §8).
+
+`apply_ai_background_removal` (FR-15) is the one render step that isn't a pure FFmpeg filter —
+it calls a segmentation/matting model (GPU) before compositing. Scoped and costed separately
+per ADR-009; do not let it block the FFmpeg-only render path for everything else.
+
+---
+
+## Database Schema (Postgres)
 
 ```sql
 users
   id UUID PK
-  supabase_id TEXT UNIQUE       -- from Supabase JWT sub claim
   email TEXT UNIQUE
+  password_hash TEXT
+  credits_balance INT DEFAULT 0        -- NFR-2
+  created_at, updated_at TIMESTAMPTZ
+
+projects
+  id UUID PK
+  user_id UUID FK → users
   name TEXT
-  preferred_name TEXT           -- shown in AI reflections instead of name if set
-  timezone TEXT DEFAULT 'UTC'
-  fcm_nudge_hour INT DEFAULT 8  -- local hour to send morning nudge (0-23)
-  nudge_enabled BOOLEAN DEFAULT true
-  nudge_auto_time BOOLEAN DEFAULT true -- true = nudge at the learned typical recording hour (migration 000033)
-  goal TEXT                     -- stress|anxiety|grief|depression|relationships|career|trauma|curious
-  age_range TEXT                -- under_18|18_24|25_34|35_44|45_plus; nullable (migration 000021)
-  voice_language TEXT DEFAULT 'auto' -- therapy TTS voice: auto|english|hindi (migration 000027)
-  plan TEXT DEFAULT 'free'      -- free | plus | pro | b2b (migration 000011)
-  plan_expires_at TIMESTAMPTZ   -- NULL = no expiry
-  password_hash TEXT            -- only set for local-auth users
-  streak_freeze_count INT DEFAULT 0
-  streak_freeze_granted_week DATE
+  current_edl_version_id UUID FK → edl_versions NULL
   created_at, updated_at TIMESTAMPTZ
 
-entries
+media
   id UUID PK
-  user_id UUID FK → users
-  audio_key TEXT                -- MinIO/R2 object key (deleted after processing)
-  audio_size_bytes BIGINT
+  project_id UUID FK → projects
+  storage_key TEXT
   duration_sec FLOAT
-  status entry_status           -- ENUM: pending | processing | completed | failed
-  transcript TEXT
-  language TEXT                 -- detected by Whisper
-  search_vector tsvector        -- GIN indexed, auto-updated by trigger on transcript change
+  status media_status                  -- ENUM: pending | processing | ready | failed
   error_msg TEXT
-  retry_count INT DEFAULT 0
   created_at, updated_at TIMESTAMPTZ
 
-entry_analysis                  -- 1:1 with entries
+media_analysis                          -- 1:1 with media
   id UUID PK
-  entry_id UUID FK → entries UNIQUE
-  mood_score INT (1-100)        -- 1=crisis-level, 50=neutral, 100=euphoric
-  emotional_tone JSONB          -- [{"emotion": str, "intensity": float}]
-  topics TEXT[]                 -- 2-5 concrete topics from the entry
-  key_quotes TEXT[]             -- verbatim or near-verbatim phrases
-  summary TEXT                  -- factual, third-person, 2-3 sentences
-  reflection TEXT               -- warm 3-5 sentences + one open question
-  morning_nudge TEXT            -- 1 sentence, specific to this entry
-  is_crisis BOOLEAN DEFAULT false
-  connection_insight TEXT       -- occasional cross-entry pattern ("3rd time X came up this month");
-                                -- computed deterministically in the worker, NULL when no pattern (migration 000033)
-  dream_symbols TEXT[]          -- NULL for non-dream entries; 3-6 symbols extracted from the dream (migration 000016)
-  dream_type TEXT               -- NULL for non-dream entries; nightmare|lucid|recurring|vivid|surreal|mundane (migration 000016)
-  psychological_lens TEXT       -- NULL for non-dream entries; Jungian/depth-psychology reading (migration 000023)
-  vedic_lens TEXT               -- NULL for non-dream entries; Vedic Svapna Shastra reading (migration 000023)
-  created_at, updated_at TIMESTAMPTZ
-
-conversations                   -- 1:1 with entries (one follow-up per entry)
-  id UUID PK
-  entry_id UUID FK → entries UNIQUE
-  user_id UUID FK → users
-  turn_count INT DEFAULT 0      -- incremented on each user message; max 3
-  is_closed BOOLEAN DEFAULT false
-  created_at, updated_at TIMESTAMPTZ
-
-conversation_messages
-  id UUID PK
-  conversation_id UUID FK → conversations
-  role TEXT CHECK (role IN ('user','assistant'))
-  content TEXT
+  media_id UUID FK → media UNIQUE
+  transcript JSONB                     -- word-level timestamps
+  scenes JSONB                         -- [{start_sec, end_sec}]
+  tags JSONB                           -- [{start_sec, end_sec, tag}] talking_head|action|b_roll|static
+  beats JSONB                          -- [{time_sec}], tempo_bpm FLOAT, NULL if no audio
+  faces JSONB                          -- [{track_id, frames: [{time_sec, bbox}]}]
   created_at TIMESTAMPTZ
 
-user_devices                    -- FCM tokens per device
+edl_versions                            -- append-only
   id UUID PK
-  user_id UUID FK → users
-  fcm_token TEXT UNIQUE
-  platform TEXT                 -- 'ios' | 'android' | 'unknown'
+  project_id UUID FK → projects
+  edl JSONB                            -- full EDL document, see schema above
+  created_by TEXT                      -- 'agent' | 'user'
+  created_at TIMESTAMPTZ
+
+edl_operations                          -- one row per tool call, agent or manual
+  id UUID PK
+  project_id UUID FK → projects
+  edl_version_id UUID FK → edl_versions
+  actor TEXT                           -- 'agent' | 'user'
+  tool TEXT
+  args JSONB
+  reasoning TEXT NULL                  -- agent's stated "why" — NFR-3
+  created_at TIMESTAMPTZ
+
+presets                                 -- data-driven, NFR-7 — no redeploy to add a Reels trend
+  id TEXT PK
+  name TEXT
+  category TEXT                        -- pacing | caption_style | transition_pack | framing
+  config JSONB
   created_at, updated_at TIMESTAMPTZ
 
-nudges                          -- push notifications (morning, re-engagement, streak risk, check-in)
+render_jobs
   id UUID PK
-  user_id UUID FK → users
-  entry_id UUID FK → entries    -- the entry that generated this nudge (NULL for reengagement/streak_risk)
-  message TEXT
-  scheduled_at TIMESTAMPTZ      -- user's nudge hour (learned or configured)
-  timezone TEXT
-  status nudge_status           -- ENUM: pending | sent | failed
-  nudge_type TEXT DEFAULT 'morning' -- morning | reengagement | streak_risk | checkin (migrations 000030, 000033)
-  sent_at TIMESTAMPTZ
+  project_id UUID FK → projects
+  edl_version_id UUID FK → edl_versions
+  status render_status                 -- ENUM: queued | processing | completed | failed
+  export_settings JSONB
+  output_key TEXT NULL
   error_msg TEXT
-  created_at TIMESTAMPTZ
-
-dead_letter_jobs                -- failed worker jobs for audit / retry
-  id UUID PK
-  entry_id UUID FK → entries
-  payload JSONB
-  error TEXT
-  attempt INT
-  created_at TIMESTAMPTZ
-
-weekly_reviews                  -- Claude-generated weekly narrative
-  id UUID PK
-  user_id UUID FK → users
-  week_start DATE               -- Sunday of the reviewed week
-  narrative TEXT
-  top_emotions TEXT[]
-  mood_arc JSONB                -- [{date, avg_mood}]
-  entry_count INT
-  status TEXT                   -- pending | completed | failed
-  scheduled_at, generated_at TIMESTAMPTZ
-
-annual_reviews                  -- Claude-generated yearly narrative (migration 000014)
-  id UUID PK
-  user_id UUID FK → users
-  year INT UNIQUE per user
-  narrative TEXT
-  top_emotions TEXT[]
-  top_topics TEXT[]
-  mood_arc JSONB                -- [{month:"YYYY-MM", avg_mood, entry_count}]
-  entry_count INT
-  avg_mood INT
-  status TEXT                   -- pending | completed | failed
-  scheduled_at, generated_at TIMESTAMPTZ
-
-journey_templates               -- seeded guided journey configs (migration 000013)
-  id TEXT PK                    -- e.g. "stress_relief"
-  title TEXT
-  description TEXT
-  step_count INT
-  estimated_minutes INT
-  tags TEXT[]
-  prompts TEXT[]
-
-journey_sessions                -- user's progress through a journey
-  id UUID PK
-  user_id UUID FK → users
-  journey_id TEXT FK → journey_templates
-  current_step INT DEFAULT 0
-  status TEXT                   -- in_progress | completed
   created_at, updated_at TIMESTAMPTZ
 
-journey_steps                   -- one row per step per session
+reference_profiles                      -- Phase 3 — structure only, no source media (ADR-002)
   id UUID PK
-  session_id UUID FK → journey_sessions
-  step_index INT
-  entry_id UUID FK → entries    -- NULL until step completed
-  completed BOOLEAN DEFAULT false
+  project_id UUID FK → projects
+  source_url TEXT
+  structural_profile JSONB             -- cut timing offsets, pacing curve, text-timing pattern
+  created_at TIMESTAMPTZ
 
-life_chapters                   -- user-defined named time periods (migration 000015)
+publish_jobs                            -- Phase 4
   id UUID PK
-  user_id UUID FK → users
-  title TEXT
-  description TEXT
-  start_date DATE
-  end_date DATE                 -- NULL = ongoing
-  emoji TEXT
-  color TEXT DEFAULT '#7C3AED'
-  summary TEXT                  -- Claude-generated on demand via POST /chapters/:id/summarize
+  render_job_id UUID FK → render_jobs
+  status publish_status                -- ENUM: container_created | processing | published | failed
+  ig_container_id TEXT
+  ig_media_id TEXT NULL
+  error_msg TEXT
   created_at, updated_at TIMESTAMPTZ
 
-people                          -- relationship map: persons extracted from entries (migration 000017)
+credits_ledger                          -- NFR-2, every debit traceable to what caused it
   id UUID PK
   user_id UUID FK → users
-  name TEXT                     -- case-insensitive unique per user
-  role TEXT                     -- family | friend | colleague | romantic | other
-  mention_count INT
-  positive_count INT
-  negative_count INT
-  last_mentioned_at TIMESTAMPTZ
-  created_at, updated_at TIMESTAMPTZ
-
-person_mentions                 -- one row per person per entry
-  id UUID PK
-  person_id UUID FK → people
-  entry_id UUID FK → entries
-  user_id UUID FK → users
-  sentiment TEXT                -- positive | neutral | negative
-  context TEXT                  -- excerpt from entry mentioning the person
-
-therapy_sessions                -- therapy mode sessions (migrations 000018, 000020)
-  id UUID PK
-  user_id UUID FK → users
-  status therapy_session_status -- ENUM: active | completed | expired | crisis_detected
-  persona TEXT DEFAULT 'comforting' -- comforting | rational | cbt | mindful (migration 000020)
-  started_at TIMESTAMPTZ
-  expires_at TIMESTAMPTZ        -- started_at + 1 hour, enforced server-side
-  ended_at TIMESTAMPTZ
-  duration_sec INT
-  turn_count INT DEFAULT 0
-  crisis_warnings INT DEFAULT 0 -- 0=none; 1=de-escalating (next detection→hard stop) (migration 000020)
-  context_snapshot JSONB        -- mood_avg_30d, top_emotions, top_topics, recent_summaries, past_session_summaries
-  post_session_summary TEXT
-  billing_amount_paise INT      -- 49900 = ₹499; 0 = covered by plan
-  created_at TIMESTAMPTZ
-
-therapy_messages
-  id UUID PK
-  session_id UUID FK → therapy_sessions
-  role TEXT CHECK (role IN ('user','assistant'))
-  content TEXT
-  input_mode TEXT               -- 'voice' | 'text'
-  created_at TIMESTAMPTZ
-
-payments                        -- purchase records for plan upgrades; one row per store transaction (migrations 000026, 000029, 000035)
-  id UUID PK
-  user_id UUID FK → users
-  transaction_id TEXT UNIQUE    -- store transaction ID (Apple transaction_id / Play orderId); unique for replay protection
-  plan TEXT                     -- plan granted: plus | pro
-  amount BIGINT                 -- 0 for IAP rows (price is store-managed); legacy Stripe rows kept their amount
-  currency TEXT                 -- '' for IAP rows; legacy Stripe rows: 'inr' | 'usd'
-  store TEXT                    -- 'apple' | 'google' ('stripe' on legacy rows)
-  product_id TEXT               -- IAP product identifier, e.g. "com.dreamlog.app.plus.monthly"
-  country CHAR(2)               -- ISO 3166-1 alpha-2, e.g. "IN" | "US" (migration 000029)
-  created_at TIMESTAMPTZ
-
-analytics_events                -- append-only product event stream (migration 000028); privacy-safe (IDs/metadata only)
-  id UUID PK
-  user_id UUID FK → users NULL  -- NULL for pre-auth / anonymous events
-  event_name TEXT               -- e.g. signup, entry_completed, therapy_session_started
-  properties JSONB DEFAULT '{}'
-  created_at TIMESTAMPTZ
-
-
-therapist_keys                  -- envelope encryption: per-therapist wrapped data keys (migration 000034)
-  therapist_id UUID PK FK → therapists
-  wrapped_dek BYTEA             -- 32-byte DEK encrypted by MASTER_ENCRYPTION_KEY; DB never holds a usable key
-  created_at TIMESTAMPTZ
-
-external_clients                -- therapist's own offline clients, NOT app users (migration 000034)
-  id UUID PK
-  therapist_id UUID FK → therapists
-  name_enc BYTEA                -- AES-256-GCM ciphertext (per-therapist DEK)
-  role TEXT DEFAULT 'client'
-  archived BOOLEAN DEFAULT false
-  created_at, updated_at TIMESTAMPTZ
-
-client_sessions                 -- one row per consultation; therapist session notes (migration 000034)
-  id UUID PK
-  therapist_id UUID FK → therapists
-  external_client_id UUID FK NULL  -- exactly one of these two set (CHECK)
-  linked_user_id UUID FK NULL      -- consented app-user client
-  session_date DATE
-  status client_session_status  -- ENUM: pending | processing | completed | failed
-  image_key TEXT                -- note photo key; object DELETED after OCR (ADR-019)
-  raw_text_enc BYTEA            -- encrypted OCR output
-  bullets_enc BYTEA             -- encrypted JSON array of editable bullets
-  summary_enc BYTEA             -- encrypted AI summary
-  error_msg TEXT, retry_count INT
-  created_at, updated_at TIMESTAMPTZ
-
--- users also gained: tos_accepted_at TIMESTAMPTZ, tos_version TEXT (migration 000034)
--- therapists also gained: client_consent_accepted_at TIMESTAMPTZ, client_consent_version TEXT
-
--- Views
-v_daily_mood: per-user daily avg mood_score (excludes crisis entries)
-```
-
----
-
-## Auth Architecture
-
-Two paths coexist and must not be conflated:
-
-**Path A - Supabase JWT (all protected routes)**
-- Mobile generates JWT via Supabase Auth (email/password, Google Sign-In, and Sign in with Apple on iOS)
-- Dev: manually generate at jwt.io with `SUPABASE_JWT_SECRET`
-- `internal/middleware/auth.go` validates HS256 signature, extracts `sub` + `email`
-- If user doesn't exist in DB yet → auto-provisions (INSERT users)
-- Sets `userID` in Gin context for downstream handlers
-
-**Path B - Local email/password (only `/auth/register` and `/auth/login`)**
-- `internal/services/auth.go`: bcrypt hash on register, compare on login
-- Mints its own JWT with same secret as Supabase (so the middleware can validate it)
-- Useful for dev and for users who don't want Supabase
-
-Both paths produce the same JWT format - middleware doesn't know which path minted the token.
-
----
-
-## Crisis Detection (Safety-Critical)
-
-**Stage 1 - Keyword Match** (`services/crisis.go`)
-- ~20 high-certainty phrases checked against transcript (case-insensitive, O(n) string scan)
-- Latency: <1 ms
-- No AI call - deterministic
-- If match: immediately mark `is_crisis=true`, return crisis resource message with hotlines
-
-**Stage 2 - Claude Confirmation**
-- Triggered when Stage 1 doesn't match but transcript has ambiguous distress signals
-- Sends a yes/no prompt to Claude: "Does this transcript indicate active suicidal ideation or intent to harm?"
-- If Claude returns "yes" OR if Claude is unreachable (network error, timeout, API error) → treated as crisis
-- Fail-safe: uncertain = crisis. This is intentional and must never be changed.
-
-Crisis entries:
-- Get `is_crisis=true` in `entry_analysis`
-- Are excluded from `v_daily_mood` view (don't skew mood stats)
-- Skip regular reflection generation entirely
-- Trigger crisis resource message instead of reflection
-
----
-
-## AI Prompt Architecture
-
-All prompts live in `internal/services/prompts.go`. Never scatter prompt strings elsewhere.
-
-**AnalyzeEntry** - `buildSystemPrompt()` + `buildUserPrompt(input)`
-- System: fixed instructions, output schema, few-shot examples, forbidden words
-- User: user context (name, account age, emotion trend, topic trend) + last 5 entry summaries + current transcript
-- Output: strict JSON with 7 fields (emotional_tone, topics, mood_score, key_quotes, summary, reflection, morning_nudge)
-- When mode=dream: 4 additional fields - dream_symbols, dream_type, psychological_lens (Jungian), vedic_lens (Vedic Svapna Shastra)
-
-**Follow-up Conversation** - `buildFollowUpSystemPrompt(transcript, reflection)`
-- Injects original transcript + original reflection into system prompt
-- Stateless per turn - full message history sent each call
-- Max 3 user turns enforced in `services/conversation.go`, not in the prompt
-
-**Context Builder** (`services/context_builder.go`)
-- Fetches last 5 completed entries for the user
-- Derives `EmotionTrend` (most frequent emotions across entries)
-- Derives `TopicTrend` (most frequent topics across entries)
-- Injects both into `buildUserPrompt` - this is what makes reflections feel personalized
-
----
-
-## Therapist Note OCR Pipeline
-
-Runs as a goroutine inside the worker process (`workers/note_ocr.go`), consuming a
-separate Redis queue (`dreamlog:notes:queue`):
-
-```
-POST /therapists/sessions { image_key } → INSERT client_sessions (pending) → LPUSH job
-Worker: download photo → Claude vision OCR (raw_text + bullets)
-      → encrypt with therapist DEK → store ciphertext, status=completed
-      → DELETE photo from storage (ADR-019)
-```
-
-Key properties:
-- **No crisis screening** (ADR-018) - these are clinical records about a client.
-- **Envelope encryption** (ADR-017): plaintext exists only in worker/API memory;
-  `MASTER_ENCRYPTION_KEY` must be set on both API and worker.
-- Same retry/DLQ discipline as the entry pipeline; unreadable photos fail permanently
-  with a therapist-visible error and the photo is still deleted.
-- Full feature doc: docs/THERAPIST_PORTAL.md.
-
-## Worker Concurrency
-
-- Single `BRPOP` loop - processes one job at a time per worker process
-- Scale horizontally: `make scale-worker N=3` runs 3 worker replicas
-- Each worker is stateless - safe to run N replicas
-- Redis queue is the coordination point - atomic BRPOP ensures no double-processing
-- Failed jobs: after `WORKER_MAX_RETRIES` attempts → inserted into `dead_letter_jobs`
-
----
-
-## Storage Flow
-
-Audio lifecycle:
-1. Client gets pre-signed PUT URL from `POST /entries/presign`
-2. Client PUTs audio directly to MinIO/R2 (backend never sees the bytes)
-3. Worker downloads audio from storage to process with Whisper
-4. Worker deletes audio from storage after successful transcription
-5. Audio key remains in `entries.audio_key` for audit but object no longer exists
-
-In dev: MinIO at `http://localhost:9001` (console), bucket `dreamlog-audio`
-In prod: Cloudflare R2, same S3-compatible API
-
----
-
-## Nudge Scheduler
-
-Runs as a goroutine inside the worker process (`workers/nudge_scheduler.go`):
-- Polls `nudges` table every 60 seconds
-- Finds rows where `status='pending'` AND `scheduled_at <= NOW()`
-- Sends FCM push via `services/fcm.go`
-- Updates row to `status='sent'` or `status='failed'`
-
-Morning nudge creation: triggered at end of successful entry processing
-- `scheduled_at` = next occurrence of the user's nudge hour in `users.timezone`
-- **Adaptive timing** (migration 000033): when `users.nudge_auto_time = true`
-  (default), the nudge hour is the user's *learned typical recording hour* -
-  the modal local hour of the last 20 completed entries, trusted only when
-  ≥3 of them fall in that hour (`NudgeRepository.TypicalEntryHour`). Otherwise
-  falls back to `fcm_nudge_hour`. Explicitly setting `fcm_nudge_hour` via
-  PUT /me flips auto off - a manual choice wins.
-- One nudge per entry - no duplicates
-
-Other nudge types (each with its own dedup window):
-- **Re-engagement** (`workers/reengagement_scheduler.go`): warm, non-guilt push
-  for users with no completed entry in 26h+, sent at their nudge hour.
-- **Streak-at-risk** (`workers/streak_risk_scheduler.go`): 21:00-local push when
-  an active streak (≥3 days: entry yesterday, none today) is about to break.
-  Message states the streak length; copy is caring, never guilt-driven.
-- **Check-in** (`POST /entries/:id/checkin` → `NudgeService.ScheduleCheckinNudge`):
-  user-requested "check in on this tomorrow" self-set trigger, delivered
-  tomorrow at the nudge hour; message reuses the entry's `morning_nudge`.
-  One pending check-in per entry.
-
-Mobile deep link: tapping any nudge notification lands directly on the record
-screen (`src/services/push.ts` maps FCM data `type` → `/record`).
-
-Device token registration (mobile side of the push pipeline, added 2026-06-11):
-- `mobile/src/services/push.ts` runs on auth (wired in `app/_layout.tsx`): requests notification
-  permission (incl. Android 13 `POST_NOTIFICATIONS`), fetches the FCM token via
-  `@react-native-firebase/messaging`, calls `POST /devices`, and re-registers on token rotation
-- Fail-silent by design: Expo Go, denied permission, or missing iOS Firebase config never crash the app
-- Backend upserts on `fcm_token` into `user_devices`
-- `services/fcm.go` authenticates to the FCM HTTP v1 API via `golang.org/x/oauth2/google`
-  (service-account JWT exchange, cached auto-refreshing token source); skips silently when
-  `FCM_CREDENTIALS_JSON` / `FCM_PROJECT_ID` are unset (dev)
-- iOS delivery additionally requires an APNs key uploaded to Firebase (see LAUNCH_CHECKLIST.md §2b)
-
----
-
-## Therapy Mode Architecture
-
-Therapy Mode is a real-time voice conversation feature. Unlike journal entries (async, worker-processed), therapy sessions are synchronous request-response cycles driven directly by the API server.
-
-### Session Flow
-
-```
-Mobile
-  │
-  ├─ POST /therapy/sessions
-  │     backend: INSERT therapy_sessions (status=active), load user journal context
-  │     ← { session_id, context_loaded: true, expires_at }
-  │
-  │   [For each conversation turn:]
-  │
-  ├─ POST /therapy/sessions/:id/presign   (if voice input)
-  │     ← { upload_url, audio_key }       # same presign pattern as journal entries
-  │
-  ├─ PUT audio → MinIO/R2 (direct)
-  │
-  ├─ POST /therapy/sessions/:id/messages
-  │     { audio_key? OR content, input_mode: "voice"|"text" }
-  │     backend:
-  │       → if audio_key: Whisper transcribe (synchronous, not queued)
-  │       → run crisis detection (Stage 1 + Stage 2, same fail-safe as entries)
-  │       → if crisis: mark session crisis_detected, return crisis resources, close session
-  │       → check session not expired (started_at + 1hr < NOW())
-  │       → fetch session message history
-  │       → Claude therapy prompt (with journal context injected at session start)
-  │       → if TTS enabled: generate audio via Azure Speech TTS (persona voice +
-  │         empathetic SSML style; Hindi voice when the user's turn was Hindi;
-  │         OpenAI TTS fallback when Azure is not configured)
-  │       → INSERT therapy_session_messages (user + assistant)
-  │       → UPDATE therapy_sessions (turn_count, last_active_at)
-  │       → DELETE user audio from storage immediately after transcription
-  │     ← { user_message, assistant_message, tts_url?, session_state }
-  │
-  ├─ POST /therapy/sessions/:id/end       (user ends early)
-  │     backend: generate post-session summary via Claude
-  │     ← { summary, duration_sec, turn_count }
-  │
-  └─ GET /therapy/sessions/:id            (poll session state)
-       ← { status, turn_count, expires_at, messages[] }
-```
-
-### Therapy Session Database Schema
-
-```sql
-therapy_sessions
-  id UUID PK
-  user_id UUID FK → users
-  status therapy_session_status    -- ENUM: active | completed | expired | crisis_detected
-  started_at TIMESTAMPTZ
-  expires_at TIMESTAMPTZ           -- started_at + 1 hour, enforced server-side
-  ended_at TIMESTAMPTZ NULL
-  duration_sec INT                 -- actual elapsed seconds at end
-  turn_count INT DEFAULT 0
-  context_snapshot JSONB           -- snapshot of journal context loaded at session start
-                                   -- { mood_avg_30d, top_emotions, top_topics, recent_summaries[] }
-  post_session_summary TEXT NULL   -- Claude-generated summary after session ends
-  billing_amount_paise INT         -- amount charged (49900 = ₹499)
-  created_at TIMESTAMPTZ
-
-therapy_session_messages
-  id UUID PK
-  session_id UUID FK → therapy_sessions
-  role TEXT CHECK (role IN ('user','assistant'))
-  content TEXT                     -- transcribed text (user) or AI response (assistant)
-  input_mode TEXT CHECK (input_mode IN ('voice','text'))  -- how user submitted
+  delta INT                            -- negative = spend
+  reason TEXT                          -- 'render' | 'agent_turn' | 'ai_cutout' | 'grant'
+  ref_id UUID NULL                     -- render_jobs.id / edl_operations.id, etc.
   created_at TIMESTAMPTZ
 ```
 
-### Therapy Prompt Architecture
+---
 
-Therapy Mode adds two new prompt builders in `internal/services/prompts.go`:
+## Job Queue
 
-- **`buildTherapyModeSystemPrompt(ctx TherapyContext)`** - injects the user's journal context (30-day avg mood, top emotions, top topics, last 5 entry summaries) at session start. Sets conversational therapeutic style: active listening, Socratic reflection, no diagnosis, no prescriptions. Includes mandatory disclaimer in every session start.
-- **`buildTherapyPostSessionPrompt(messages []Message)`** - generates 3-sentence session summary after session ends.
+BullMQ on Redis. Queues:
+- **`ingest`** — ML sidecar consumes; media understanding pipeline.
+- **`reference-analysis`** — ML sidecar consumes; Phase 3 only.
+- **`render`** — `apps/api` render workers consume.
+- **`publish`** — Phase 4, polls Instagram container status (async, per §9).
 
-Context is injected **once at session start** (stored in `context_snapshot`) and prepended to every subsequent Claude call as a cached system prompt prefix. This keeps per-turn cost predictable and enables Claude's prompt caching to work across all turns.
+The agent tool-calling loop itself is **not** queued — it's synchronous, request/response, same
+reasoning as Ode's ADR-011 (the user is watching a chat-style interaction, queue latency would
+make it feel broken).
 
-### Cost Architecture
+---
 
-| Component | Cost/session (1 hr, 30 turns) |
-|---|---|
-| Whisper (30 min user speech) | ~$0.18 |
-| Claude Sonnet (with prompt caching) | ~$0.70 |
-| Azure Speech TTS (optional, AI voice out, ~8K chars) | ~$0.13 standard / ~$0.18 HD voices |
-| **Total** | **~$1.05** |
+## Cost / Credits Architecture (NFR-2)
 
-Priced at ₹499/session standalone (₹299 member price for Pro users beyond their
-included session), or included in Pro plan (1 session/month). See docs/PRICING.md.
-
-### Key Invariants
-
-1. **Crisis detection runs on every user message** - same two-stage fail-safe as journal entries (ADR-002). If crisis detected, session immediately ends and crisis resources are returned. No exceptions.
-2. **Session hard-cap is server-side** - `expires_at = started_at + 1hr` checked before every Claude call. Mobile timer is display-only.
-3. **Audio deleted immediately after transcription** - same rule as journal entries (ADR-005). No audio retained in storage past the transcription step.
-4. **Context injected once, not re-fetched** - journal context is snapshotted at session start into `context_snapshot`. Live journal changes during the session do not affect the active session.
+Every render, every agent turn that calls the LLM, and every AI-cutout invocation debits
+`credits_ledger`. Balance is checked server-side before starting a render or an agent turn —
+never trust a client-side estimate. This is the same "server is the authority" principle Ode
+applies to therapy session time limits (that project's ADR-012).
 
 ---
 
@@ -623,11 +372,16 @@ included session), or included in Pro plan (1 session/month). See docs/PRICING.m
 
 | Concern | Dev | Prod |
 |---|---|---|
-| Storage | MinIO (Docker) | Cloudflare R2 |
-| Transcription | faster-whisper-server (local CPU) | OpenAI Whisper API |
-| AI analysis | Stubbed (`STUB_AI_ANALYSIS=true`) | Anthropic Claude API |
-| TTS (Therapy Mode) | Skipped / stubbed | Azure Speech TTS (empathetic SSML styles + Hindi voices); falls back to OpenAI TTS when `AZURE_TTS_KEY` unset |
-| Auth | Manual JWT from jwt.io | Supabase Auth |
-| Push notifications | Skipped (no FCM credentials) | Firebase Cloud Messaging |
-| IAP verification | Skipped - /billing/upgrade grants without proof | Apple verifyReceipt + Google Play Developer API (`services/iap.go`) |
-| Migrations | Auto-run on API startup | Auto-run on API startup |
+| Storage | MinIO (Docker) | Cloudflare R2 / S3 |
+| ASR | faster-whisper, local CPU/GPU | faster-whisper on GPU workers, or Whisper API |
+| Agent LLM | Anthropic Claude API (real calls; stub mode available via `STUB_AGENT=true`) | Anthropic Claude API |
+| Render | FFmpeg locally, single worker | FFmpeg worker pool, horizontally scaled |
+| Job queue | Redis (Docker) | Managed Redis |
+| Publishing | Disabled (Phase 4 not built yet) | Meta Graph API, post App Review |
+| DB | Postgres (Docker) | Managed Postgres |
+
+---
+
+*This document describes the target architecture derived from `ai-video-editor-SRD.md`. Update
+it as implementation decisions diverge from the design — see DECISIONS.md for the "why" behind
+anything that looks non-obvious.*

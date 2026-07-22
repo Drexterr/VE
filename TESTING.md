@@ -1,147 +1,139 @@
-# DreamLog Testing Strategy
+# Reels AI Editor — Testing Strategy
 
-## Current State (updated 2026-06-11)
+## Current State
 
-**600+ unit/integration tests exist** covering Priorities 1–10 below. Coverage by package:
+Pre-implementation. This document defines the testing plan to build alongside Phase 0-4 of
+`ROADMAP.md`; update the coverage table below as suites land.
 
 | Package | Coverage | Notes |
 |---|---|---|
-| `internal/models` | 100% | pure logic |
-| `internal/middleware` | ~87% | incl. JWKS/ES256 path; uncovered = live-network branches |
-| `internal/handlers` | ~77% | all routes incl. billing verification, therapy handler (Phase 6 + 8), exports |
-| `internal/workers` | ~78% | full pipeline; uncovered = long-running `Run()` scheduler loops |
-| `internal/services` | ~72% | crisis.go ~100% (CI gate ≥90% ✅); therapy_test.go covers all Phase 8/9 cases (layered crisis, personas, session continuity, wind-down); analytics_test.go covers analytics service; tts_test.go + fcm_test.go cover external client paths via httptest |
-| `pkg/apierr` | 100% | pure logic |
-| `internal/repositories`, `pkg/queue`, `pkg/storage` | 0% | need real Postgres/Redis/MinIO — integration tier, see Test Database below |
-| `cmd/*`, `internal/config` | 0% | process entry points; exercised by `make dev` smoke run |
+| `packages/edl-schema` | — | pure validation logic, should reach ~100% early |
+| `apps/api/src/services/edl` | — | EDL mutation engine — highest-priority target, see Priority 1 |
+| `apps/api/src/services/agent` | — | tool-calling loop, needs a mock Claude client |
+| `apps/api/src/services/render` | — | EDL → FFmpeg compiler |
+| `services/ml/pipelines` | — | ASR/scene/beat/face detection, needs golden-output fixtures |
+| `apps/api/src/repositories` | — | needs real Postgres — integration tier, see Test Database |
 
-The repository/queue/storage tier is intentionally untested at unit level — mocking
-the DB is forbidden (see Test Database). Closing that gap requires the
-testcontainers-go suite described below, which needs Docker and belongs in CI.
-
-Run all backend tests: `go test ./...`
-Run specific package: `go test ./internal/services/...`
+Run backend tests: `pnpm --filter api test`
+Run ML sidecar tests: `pytest services/ml`
 
 ---
 
-## Priority 1 - Safety-Critical (Build First)
+## Priority 1 — EDL Integrity (Data-Loss-Critical)
 
-### Crisis Detection (`internal/services/crisis.go`)
+This is the highest-priority test target. A bug here loses or corrupts a user's edit — the
+closest thing this project has to Ode's crisis-detection stakes: not physical safety, but it is
+the failure mode that destroys trust in the product fastest (per NFR-3, FR-10).
 
-This is the highest-priority test target. A bug here can harm a real user.
-
-```go
-// Must cover:
-TestCrisisStage1_KeywordMatch          // each of the 20+ phrases triggers stage 1
-TestCrisisStage1_NormalText_NoMatch    // benign transcript passes through
-TestCrisisStage2_ClaudeConfirmsYes     // ambiguous → Claude says yes → crisis
-TestCrisisStage2_ClaudeConfirmsNo      // ambiguous → Claude says no → not crisis
-TestCrisisStage2_ClaudeUnreachable     // network error → defaults to crisis (fail-safe)
-TestCrisisStage2_ClaudeTimeout         // timeout → defaults to crisis (fail-safe)
-TestCrisis_EntryMarkedCorrectly        // is_crisis=true stored in DB
 ```
-
-Use a mock Claude client for Stage 2 tests. The mock should be injectable via interface.
-
----
-
-## Priority 2 - Core Pipeline (`internal/workers/transcription.go`)
-
-The entire app's value runs through this file.
-
-```go
-TestPipeline_HappyPath                 // transcribe → crisis check → context → claude → analysis stored, status=completed
-TestPipeline_TranscriptionFails        // whisper error → status=failed, dead letter job created
-TestPipeline_CrisisEntry               // crisis detected → is_crisis=true, reflection NOT generated, status=completed
-TestPipeline_ClaudeJSONMalformed       // claude returns invalid JSON → status=failed, retry counted
-TestPipeline_MaxRetriesExceeded        // retry_count >= WORKER_MAX_RETRIES → dead letter, no infinite loop
-TestPipeline_AudioDeletedAfterSuccess  // storage.Delete called after successful transcription
-TestPipeline_AudioNotDeletedOnFailure  // storage.Delete NOT called if transcription fails
-```
-
-Use table-driven tests. Mock Whisper, Claude, and storage clients via interfaces.
-
----
-
-## Priority 3 - Claude Service (`internal/services/claude.go`)
-
-```go
-TestAnalyzeEntry_ParsesAllFields       // valid JSON → all 7 fields populated in AnalysisResult
-TestAnalyzeEntry_MoodScoreBounds       // mood_score always 1-100
-TestAnalyzeEntry_EmotionalToneFormat   // emotional_tone is array of {emotion, intensity}
-TestAnalyzeEntry_MalformedJSON         // non-JSON response → returns error, not panic
-TestAnalyzeEntry_CrisisJSON            // {"crisis": true} response → returns crisis flag
-TestAnalyzeEntry_StubMode              // STUB_AI_ANALYSIS=true → returns valid stub without API call
-TestFollowUp_TurnCountEnforced         // 4th turn rejected before calling Claude
-TestFollowUp_ContextInjected           // original transcript + reflection in system prompt
+TestEDL_ToolCall_ValidatesBeforeApply       // malformed tool args rejected, EDL unchanged
+TestEDL_ToolCall_RejectedCallNeverPersisted // no edl_versions row written on validation failure
+TestEDL_Mutation_ProducesNewVersion         // every accepted tool call → new edl_versions row
+TestEDL_Operations_LoggedWithReasoning      // edl_operations row written per tool call, agent AND manual (ADR-005)
+TestEDL_Revert_RestoresExactPriorState      // pointing current_edl_version_id at an old version round-trips exactly
+TestEDL_ConcurrentEdits_NoLostUpdate        // agent turn + manual edit racing don't silently drop one
+TestEDL_ManualAndAgentPath_SameValidation   // timeline UI operations go through identical schema validation as agent tool calls (ADR-010)
 ```
 
 ---
 
-## Priority 4 - HTTP Handlers (Integration Tests)
+## Priority 2 — Ingestion Pipeline (`services/ml/pipelines`)
 
-Use `net/http/httptest` with Gin in test mode. Use a real test PostgreSQL instance (see below) or mock repositories.
+The entire product's understanding of footage runs through this. Use golden fixture clips
+(short, checked-in, silent-friendly) with known expected output ranges — not exact-match on ML
+output, since models drift; assert structural properties instead (e.g., "at least one scene
+boundary detected," "transcript word count within expected range").
 
-```go
-TestPresign_ReturnsUploadURL           // POST /entries/presign → 200 with upload_url and audio_key
-TestCreateEntry_CreatesRowAndQueuesJob // POST /entries → 201, DB row exists, Redis job pushed
-TestGetEntry_NotFound                  // GET /entries/unknown-id → 404
-TestGetEntry_WrongUser                 // entry exists but belongs to different user → 404
-TestGetAnalysis_EntryPending           // GET /entries/:id/analysis when status=pending → 409
-TestGetAnalysis_EntryCompleted         // GET /entries/:id/analysis when completed → 200 with all fields
-TestSendMessage_ThirdTurnClosesConvo   // 3rd message → turn_count=3, is_closed=true
-TestSendMessage_FourthTurnRejected     // 4th message → 409
-TestMoodWeekly_ExcludesCrisis          // crisis entries not counted in avg_mood
-TestSearch_FullText                    // GET /entries/search?q=anxiety → matches transcript
-TestAuth_InvalidJWT                    // missing or malformed Authorization → 401
-TestAuth_ExpiredJWT                    // expired token → 401
-
-// User profile - age_range
-TestUpdateMe_AgeRange_Valid            // PUT /me { age_range: "25_34" } → 200, field persisted
-TestUpdateMe_AgeRange_InvalidValue     // PUT /me { age_range: "22_30" } → 400
-TestUpdateMe_AgeRange_Omitted          // PUT /me without age_range → age_range unchanged (null stays null)
-TestGetMe_AgeRange_Returned            // GET /me → age_range present when set, omitted when null
-TestUpdateMe_AllFieldsEmpty            // PUT /me with no fields → 400 "at least one field required"
+```
+TestASR_WordLevelTimestamps            // every word has start/end, monotonically increasing
+TestASR_EmptyAudio_NoPanic             // silent/near-silent clip → empty transcript, no crash
+TestSceneDetect_FindsObviousCut        // fixture with a hard cut → boundary detected near the cut
+TestSceneDetect_StaticClip_NoFalsePositives // single continuous shot → zero or one boundary
+TestBeatDetect_KnownBPMFixture         // fixture with known tempo → detected tempo within tolerance
+TestBeatDetect_NoAudioTrack_ReturnsNull // video-only media → beats field NULL, not an error
+TestFaceDetect_SingleFace_TracksAcrossFrames // fixture with one face → track_id stable across the clip
+TestVisionTags_TalkingHeadVsAction     // fixture pair → correct rough classification
+TestIngest_PipelineFailure_MarksMediaFailed // any pipeline stage throwing → media.status=failed, error_msg set, no partial media_analysis row left dangling
 ```
 
 ---
 
-## Priority 5 - Auth (`internal/services/auth.go`)
+## Priority 3 — Agent Tool-Calling Loop (`apps/api/src/services/agent`)
 
-```go
-TestRegister_HashesPassword            // stored hash != plaintext
-TestRegister_DuplicateEmail            // second register with same email → error
-TestLogin_CorrectPassword              // returns valid JWT
-TestLogin_WrongPassword                // returns error
-TestLogin_UnknownEmail                 // returns error (same message as wrong password - no enumeration)
-TestJWT_ValidToken                     // minted token passes middleware validation
-TestJWT_ExpiredToken                   // expired token rejected
-TestJWT_WrongSecret                    // token signed with wrong secret rejected
+Use a mock Claude client (interface-injected, same pattern as Ode's `AIClient` mock).
+
+```
+TestAgent_PromptToToolCalls            // given prompt + fixture media_analysis, produces a valid tool-call sequence
+TestAgent_InvalidToolCall_RetriedNotApplied // model emits malformed args → rejected back to model, not silently dropped or half-applied
+TestAgent_MaxTurns_Enforced            // runaway tool-call loop terminates, doesn't burn unbounded credits
+TestAgent_ReasoningCaptured            // each tool call's stated reasoning lands in edl_operations.reasoning
+TestAgent_RefinementTurn_IncrementalNotFullRebuild // follow-up note ("make intro faster") produces a delta, not a full new timeline from scratch (FR-11, Phase 2)
+TestAgent_CreditCheckBeforeTurn        // insufficient credits → agent turn rejected before any Claude call is made (ADR-008)
+TestAgent_ReferenceProfile_NeverLeaksSourceMedia // Phase 3: applying a reference profile never reads/writes anything but structural_profile JSON (ADR-002)
 ```
 
 ---
 
-## Priority 6 - Context Builder (`internal/services/context_builder.go`)
+## Priority 4 — Render Engine (`apps/api/src/services/render`)
 
-```go
-TestContextBuilder_NewUser             // 0 past entries → empty trends, no panic
-TestContextBuilder_FiveEntries         // returns exactly 5 summaries, oldest→newest
-TestContextBuilder_ExcludesCrisis      // crisis entries not included in context
-TestContextBuilder_EmotionTrend        // correctly aggregates top emotions across entries
-TestContextBuilder_TopicTrend          // correctly aggregates top topics across entries
+```
+TestRenderCompile_EDLToFilterGraph     // known small EDL → expected FFmpeg filter graph shape
+TestRenderCompile_KeyframesInterpolated // zoom/pan keyframes produce continuous, not stepped, transform values
+TestRenderCompile_ChromaKey_AppliesFilter // chroma_key settings on a clip → colorkey/chromakey filter present with matching params
+TestRender_OutputMatchesReelsSpec      // rendered output: 9:16 aspect, resolution/bitrate/duration within platform limits (FR-9)
+TestRender_FailedJob_MarksStatusFailed // FFmpeg error → render_jobs.status=failed, error_msg set, no partial output_key
+TestRender_CreditsDebitedOnComplete    // successful render → credits_ledger row written (NFR-2, ADR-008)
+TestRender_AICutout_SeparatelyCredited // apply_ai_background_removal in the EDL → distinct ledger entry from the base render (ADR-009)
 ```
 
 ---
 
-## Priority 7 - Nudge Scheduler (`internal/workers/nudge_scheduler.go`)
+## Priority 5 — HTTP Handlers (Integration Tests)
 
-```go
-TestNudge_SendsPendingNudges           // nudge with scheduled_at in past → FCM called, status=sent
-TestNudge_IgnoresFutureNudges          // scheduled_at in future → FCM not called
-TestNudge_MarksSentAfterDispatch       // status updated to sent after FCM success
-TestNudge_MarksFailedOnFCMError        // FCM error → status=failed, error_msg set
-TestNudge_NoDuplicates                 // same nudge not sent twice
-TestNudge_TimezoneAware                // scheduled_at respects user's timezone
+Use a real test Postgres + Redis (see Test Database below), not mocks.
+
+```
+TestPresign_ReturnsUploadURL           // POST /media/presign → 200 with upload_url and media_key
+TestCreateMedia_QueuesIngestJob        // POST /media → 201, DB row exists, ingest job enqueued
+TestGetMedia_WrongProject_404          // media exists but belongs to a different project → 404
+TestPostEdit_AgentUnreachable_ReturnsError // Claude API error → 5xx, no partial edl_versions row committed
+TestPatchEDL_ManualEdit_AppliesAndLogs // PATCH /projects/:id/edl → new version, edl_operations row with actor='user'
+TestGetEDL_ReturnsCurrentVersion       // GET reflects current_edl_version_id, not just the latest by created_at
+TestPostRender_InsufficientCredits_402 // insufficient balance → 402, no render_jobs row created
+TestAuth_InvalidJWT                    // missing/malformed Authorization → 401
+```
+
+---
+
+## Priority 6 — Reference-Video Replication (Phase 3, Legal-Boundary-Critical)
+
+Same severity bar as Priority 1 — a bug here is a legal exposure, not just a UX bug (ADR-002).
+
+```
+TestReference_NeverPersistsSourceMedia       // after analysis, no storage object or DB row contains reference video bytes/audio
+TestReference_OfficialMetadataOnlyPath       // analysis only proceeds via oEmbed/official API fetch; no generic HTTP scrape fallback exists in the code path
+TestReference_UnsupportedURL_FailsClosed     // URL with no official metadata route → job fails explicitly, does not fall back to scraping
+TestReference_ProfileContainsNoRawFrames     // structural_profile JSON contains only offsets/curves/timing, never frame data or audio samples
+```
+
+---
+
+## Priority 7 — Presets (ADR-006)
+
+```
+TestPreset_ApplyIsDataOnly             // adding a new preset row requires zero code deploy to become usable
+TestPreset_ApplyProducesValidEDL       // applying any seeded preset to fixture media → passes EDL schema validation
+TestPreset_UnknownPresetId_404
+```
+
+---
+
+## Priority 8 — Publishing (Phase 4)
+
+```
+TestPublish_ContainerCreated_PollsUntilReady  // container creation → status polling loop terminates on ready, doesn't poll forever
+TestPublish_RateLimit_RespectsCap             // 100 posts/24h cap enforced before attempting a publish call
+TestPublish_AccountIneligible_ClearError      // non-Business account → clear, actionable error, not a raw API passthrough
 ```
 
 ---
@@ -150,284 +142,53 @@ TestNudge_TimezoneAware                // scheduled_at respects user's timezone
 
 ### Test Database
 
-Use a real PostgreSQL instance for integration tests. Options:
-1. **Docker in CI**: `docker run -e POSTGRES_PASSWORD=test -p 5433:5432 postgres:16`
-2. **`testcontainers-go`**: spin up a Postgres container per test suite (preferred)
+Real Postgres + Redis for integration tests (`testcontainers` — Node: `testcontainers` npm
+package; Python: `testcontainers-python`). Never mock the database or the queue in integration
+tests — a mocked DB/queue test can pass while the real interaction (e.g., BullMQ job payload
+shape, Postgres JSONB query semantics) is broken. This mirrors the lesson Ode's testing doc
+already learned the hard way.
 
-Never mock the database in integration tests - mocked DB tests have failed to catch real bugs.
-
-Pattern for test DB setup:
-```go
-func setupTestDB(t *testing.T) *pgxpool.Pool {
-    // connect to test DB
-    // run migrations
-    // t.Cleanup(func() { /* truncate tables */ })
+```ts
+async function setupTestDB(): Promise<Pool> {
+  // start Postgres container, run migrations, return pool
+  // afterEach: truncate tables
 }
 ```
 
 ### Mock Interfaces
 
-Key interfaces to define for testing:
-
-```go
-// services/claude.go
-type AIClient interface {
-    AnalyzeEntry(ctx context.Context, input AnalyzeEntryInput) (*AnalysisResult, error)
-    SendMessage(ctx context.Context, input ConversationInput) (string, error)
+```ts
+// services/agent/claude-client.ts
+interface AgentClient {
+  planTurn(input: AgentTurnInput): Promise<ToolCall[]>
 }
 
-// services/transcription.go
-type TranscriptionClient interface {
-    Transcribe(ctx context.Context, audioURL string) (string, string, error) // transcript, language, error
-}
-
-// pkg/storage/s3.go
-type StorageClient interface {
-    GetPresignedURL(ctx context.Context, key string) (string, error)
-    Delete(ctx context.Context, key string) error
+// services/render/ffmpeg-client.ts
+interface RenderExecutor {
+  compileAndRun(edl: EDL, exportSettings: ExportSettings): Promise<{ outputKey: string }>
 }
 ```
 
-### Running Tests
-
-```bash
-# All tests
-go test ./...
-
-# With race detector (always use in CI)
-go test -race ./...
-
-# Specific package
-go test ./internal/services/...
-
-# Verbose output
-go test -v ./internal/services/crisis_test.go
-
-# With coverage
-go test -coverprofile=coverage.out ./...
-go tool cover -html=coverage.out
+```python
+# services/ml/pipelines/interfaces.py — allows swapping real models for deterministic fixtures in CI
+class TranscriptionClient(Protocol):
+    def transcribe(self, audio_path: str) -> Transcript: ...
 ```
+
+### Golden Fixtures
+
+Short (2-5s), small, checked-in video/audio fixtures for the ML pipelines, covering: a hard cut,
+a static single-shot clip, a clip with a clear beat, a clip with one visible face, a silent
+clip. Assert structural properties, not exact model output — ML libraries update and drift.
 
 ---
 
-## Priority 8 - Therapy Mode (`internal/services/therapy.go`, `internal/handlers/therapy.go`)
-
-### Safety-Critical (same bar as Priority 1)
-
-```go
-TestTherapy_CrisisDetectedMidSession          // crisis message → session ends, crisis resources returned, no further messages accepted
-TestTherapy_CrisisFailSafe_ClaudeUnreachable  // Claude unreachable during Stage 2 → treated as crisis, session closed
-TestTherapy_CrisisFailSafe_Timeout            // Claude timeout during Stage 2 → treated as crisis, session closed
-```
-
-### Session Lifecycle
-
-```go
-TestTherapy_StartSession_LoadsJournalContext   // POST /therapy/sessions → context_snapshot populated from last 5 entries
-TestTherapy_StartSession_NoEntries             // new user with 0 entries → context_loaded=false, session still starts
-TestTherapy_ExpiredSession_RejectsMessages     // message after expires_at → 410
-TestTherapy_ExpiryEnforcedServerSide           // expires_at derived from started_at, not any client value
-TestTherapy_EndSession_GeneratesSummary        // POST /therapy/sessions/:id/end → post_session_summary set
-TestTherapy_EndSession_AlreadyEnded            // double-end → 409
-TestTherapy_GetSession_ReturnsFullHistory      // GET /therapy/sessions/:id → all messages in order
-```
-
-### Message Processing
-
-```go
-TestTherapy_VoiceInput_TranscribesAndResponds  // audio_key provided → Whisper called, transcript stored as user message
-TestTherapy_TextInput_SkipsWhisper             // content provided → Whisper NOT called
-TestTherapy_AudioDeletedAfterTranscription     // storage.Delete called after Whisper succeeds
-TestTherapy_AudioNotDeletedOnTranscriptionFail // storage.Delete NOT called if Whisper errors
-TestTherapy_WhisperTimeout_Returns504          // Whisper takes >30s → handler returns 504, no message stored
-TestTherapy_ClaudeTimeout_Returns504           // Claude takes >60s → handler returns 504, no assistant message stored
-TestTherapy_ContextInjectedFromSnapshot        // Claude system prompt contains context_snapshot fields
-TestTherapy_HistorySentEachTurn                // full message history sent to Claude on each turn
-```
-
-### Billing
-
-```go
-TestTherapy_BillingDeducted_OnStart            // session creation deducts therapy_sessions_remaining or charges
-TestTherapy_NoBillingCredit_Returns402         // no credits + not Pro → 402, no session created
-TestTherapy_ProPlan_IncludedSession            // Pro user gets 1 free session/month; extras at member price (₹299)
-```
-
-### Mock Interfaces for Therapy Tests
-
-```go
-// services/therapy.go - add to AIClient interface
-type AIClient interface {
-    AnalyzeEntry(ctx context.Context, input AnalyzeEntryInput) (*AnalysisResult, error)
-    SendMessage(ctx context.Context, input ConversationInput) (string, error)
-    TherapyTurn(ctx context.Context, input TherapyTurnInput) (string, error)
-    TherapySummary(ctx context.Context, messages []TherapyMessage) (string, error)
-}
-
-// services/tts.go
-type TTSClient interface {
-    Synthesize(ctx context.Context, text string) (audioURL string, err error)
-}
-```
-
----
-
-## Priority 9 - Enhanced Therapy Mode (Phase 8)
-
-### Safety-Critical - Layered Crisis (blocking, same bar as Priority 1 and 8)
-
-```go
-// Layered crisis - de-escalate first, then hard stop
-TestTherapy_LayeredCrisis_FirstDetection_DeEscalates         // first crisis → session stays active, crisis_warnings=1, de-escalation sent
-TestTherapy_LayeredCrisis_SecondDetection_HardStop           // second crisis → status=crisis_detected, helpline resources returned, no further messages
-TestTherapy_LayeredCrisis_FailSafe_ClaudeUnreachableOnFirst  // Claude unreachable on first detection → treat as hard stop immediately (fail safe)
-TestTherapy_LayeredCrisis_FailSafe_TimeoutOnFirst            // Claude timeout on first detection → treat as hard stop immediately (fail safe)
-TestTherapy_LayeredCrisis_SessionOpenAfterFirstWarning       // after first crisis warning, session still accepts next message
-TestTherapy_LayeredCrisis_SessionClosedAfterSecondWarning    // after second crisis, 409 returned on any subsequent message
-```
-
-### Personas
-
-```go
-TestTherapy_StartSession_DefaultPersona            // POST /therapy/sessions with no persona field → persona="comforting"
-TestTherapy_StartSession_AllPersonasAccepted       // comforting, rational, cbt, mindful all accepted; invalid value → 400
-TestTherapy_PersonaStoredInSession                 // persona returned in POST response and GET session response
-TestTherapy_PersonaSystemPromptRouting             // each persona routes to correct buildTherapyPersonaSystemPrompt_* function
-TestTherapy_PersonaPrompt_Comforting_ToneWords     // comforting prompt contains warmth-oriented language cues
-TestTherapy_PersonaPrompt_Rational_ToneWords       // rational prompt contains logic/structure cues
-TestTherapy_PersonaPrompt_CBT_ToneWords            // cbt prompt contains thought-pattern language
-TestTherapy_PersonaPrompt_Mindful_ToneWords        // mindful prompt contains grounding/present-moment language
-```
-
-### Session Continuity
-
-```go
-TestTherapy_StartSession_InjectsPastSummaries      // 3 past session summaries fetched and stored in context_snapshot.past_session_summaries
-TestTherapy_StartSession_NoPastSessions            // user's first session → has_session_history=false, no past summaries injected, no panic
-TestTherapy_StartSession_FewerThanThreeSessions    // user has 1-2 past sessions → those fetched, no error
-TestTherapy_PastSummaryInSystemPrompt              // system prompt includes past session summaries section when present
-TestTherapy_PastSummariesFromSnapshotNotLive       // past summaries read from context_snapshot, not re-queried on each turn
-```
-
-### Wind-Down
-
-```go
-TestTherapy_WindDown_PromptIncludesTimeRemaining   // system prompt includes time_remaining_sec on each turn
-TestTherapy_WindDown_SubTenMinuteInstructions      // when time_remaining_sec < 600, prompt instructs gentle wind-down
-TestTherapy_WindDown_SubTwoMinuteInstructions      // when time_remaining_sec < 120, prompt instructs wrap-up this turn
-TestTherapy_WindDown_TimeRemainingAccurate         // time_remaining_sec in session_state = max(0, expires_at - now)
-```
-
----
-
-## Priority 10 - User Profile & UX (`app/(tabs)/settings.tsx`, `app/_layout.tsx`, `app/onboarding.tsx`)
-
-These are mobile-only. Verify manually with Expo dev server; no backend tests required.
-
-### Onboarding - Age Range Step
-
-```
-OnboardingAgeRange_StepAppearsAfterName   // step 3 shown after preferred name step
-OnboardingAgeRange_SkipButton_WhenNone    // button label is "Skip" when nothing selected
-OnboardingAgeRange_ContinueButton_WhenSet // button label is "Continue" when a range selected
-OnboardingAgeRange_Deselects_OnRetap      // tapping selected range deselects it (toggle)
-OnboardingAgeRange_SavedToDB              // PUT /me called with age_range value on step 3 completion
-OnboardingAgeRange_OmittedWhenSkipped     // PUT /me called without age_range when skipped
-OnboardingAgeRange_BackNavigatesToName    // Back button returns to step 2 (name)
-OnboardingAgeRange_ContinuesToModeGate    // continuing advances to step 4 (Journal/Therapy)
-```
-
-### Settings - Profile Card & Modal
-
-```
-Settings_ProfileCard_ShowsNameNotEmail    // card sub-text shows "N entries · Plan" not email
-Settings_ProfileCard_IsClickable          // tapping card opens profile modal
-Settings_ProfileCard_ShowsChevron         // › chevron visible on profile card
-Settings_ProfileModal_ShowsEmail          // modal displays user's email address
-Settings_ProfileModal_ShowsName           // modal displays user's full name
-Settings_ProfileModal_ShowsAgeRange       // modal displays formatted age range when set
-Settings_ProfileModal_AgeRange_NotSet     // modal shows "Not set" in muted text when age_range is null
-Settings_ProfileModal_ChangeEmail_Alert   // tapping "Change email address" shows support contact alert
-Settings_ProfileModal_DismissOnBackdrop   // tapping outside modal closes it
-Settings_ProfileModal_DismissOnClose      // tapping Close button closes it
-```
-
-### Greeting Splash
-
-```
-Greeting_ShowsOnColdStart_AuthedUser      // "Hello, [name]" overlay visible on app open when logged in
-Greeting_UsesPreferredName_IfSet          // shows preferred_name over name when both exist
-Greeting_FadesIn_ThenFadesOut            // opacity: 0 → 1 → 0 over ~2.2s total
-Greeting_NotShown_WhenNeedsOnboarding    // no greeting if user hasn't completed onboarding
-Greeting_NotShown_WhenNoToken            // no greeting on auth screen
-Greeting_DoesNotBlockInteraction         // overlay gone after animation; tabs are fully interactive
-```
-
-### Therapy Index - Hero Redesign (`app/therapy/index.tsx`)
-
-```
-TherapyIndex_AmbientGlow_Visible              // pulsating purple glow renders behind hero, not on top of content
-TherapyIndex_FeatureChips_Horizontal          // 5 feature pills scroll horizontally without clipping
-TherapyIndex_ResumeBanner_HiddenNoSession     // active session banner not rendered when no active session exists
-TherapyIndex_ResumeBanner_ShownWhenActive     // banner appears and taps into session when status=active
-TherapyIndex_PersonaCards_AllFourVisible      // 4 persona cards scroll horizontally; emoji + name + tagline each visible
-TherapyIndex_StatsBar_HiddenFirstVisit        // stats bar not shown when user has no sessions
-TherapyIndex_StatsBar_ShowsAfterSession       // stats bar shows total sessions / turns / completed after first session
-TherapyIndex_SessionCard_AccentBar_Active     // active session card has brand-color left accent bar
-TherapyIndex_SessionCard_AccentBar_Other      // non-active session card has muted accent bar
-TherapyIndex_SessionCard_StatusBadge          // status badge visible on each session card
-TherapyIndex_StartCTA_NavigatesToPersonaPicker // "Start a Session" CTA → persona picker screen
-```
-
-### Therapy Session Screen - Voice-First Redesign (`app/therapy/session.tsx`)
-
-```
-TherapySession_OrbVisible_VoiceMode           // SessionOrb visible in center when inputMode=voice
-TherapySession_OrbBreathing_WhenIdle          // orb pulses subtly (1.03x scale) when idle, not recording
-TherapySession_OrbPulse_WhenRecording         // orb shows strong pulse + red glow when recording=true
-TherapySession_OrbSpinner_WhenThinking        // ActivityIndicator shown on orb when waiting for AI response
-TherapySession_Waveform_WhenRecording         // 9 animated bars shown when recording
-TherapySession_ChatButton_OpensChatMode       // tapping Chat button switches inputMode to text
-TherapySession_TextMode_ShowsFullChat         // text mode: full-height message list + text input at bottom
-TherapySession_TextMode_BackToVoice           // sending a text message auto-switches back to voice mode
-TherapySession_VoiceButton_InTextMode         // "🎙 Voice" header button returns to voice mode without sending
-TherapySession_MessageScroll_MaxHeight        // voice mode message scroll limited to ≤38% of screen height
-TherapySession_CrisisState_ShowsResources     // crisis state renders hotline cards, no input allowed
-TherapySession_EndedState_NoInput             // ended/expired session shows summary, no orb or text input
-```
-
-### Therapy Pricing Screen (`app/therapy/pricing.tsx`)
-
-```
-TherapyPricing_ShowsLoader_WhileDetectingRegion  // ActivityIndicator shown until detectAndCacheRegion resolves
-TherapyPricing_AutoINR_IndiaDevice               // device locale IN → prices shown in ₹ with no toggle
-TherapyPricing_AutoUSD_NonIndiaDevice            // non-IN locale → prices shown in $ with no toggle
-TherapyPricing_NoManualCurrencyToggle            // currency toggle UI is NOT present on the screen
-TherapyPricing_FourOptions_Visible               // Single, 5-Pack, 12-Pack, Pro cards all render
-TherapyPricing_PopularBadge_On5Pack              // 5-Pack card shows "POPULAR" badge
-TherapyPricing_BestValueBadge_OnPro             // Pro card shows "BEST VALUE" badge
-TherapyPricing_SessionPack_NavigatesToPersona    // tapping Single / 5-Pack / 12-Pack CTA → persona picker
-TherapyPricing_Pro_NavigatesToUpgrade            // tapping "Get Pro" CTA → upgrade screen
-TherapyPricing_PersonaChips_HorizontalScroll     // 4 persona chips scroll horizontally before options
-TherapyPricing_EverySessionIncludes_Visible      // info box with 5 included features renders below options
-TherapyPricing_SafetyDisclaimer_Visible          // crisis/not-therapy disclaimer text at bottom
-```
-
-### Therapy - 402 Credit Redirect
-
-```
-TherapyPersonaPicker_402_RedirectsToPricing      // starting session with no credits → navigates to /therapy/pricing
-TherapyPersonaPicker_OtherError_ShowsAlert       // non-402 errors still show Alert (not redirected)
-```
-
----
-
-### CI Requirements
+## CI Requirements
 
 Before any PR is merged:
-- `go test -race ./...` must pass
-- `go vet ./...` must pass
-- Crisis detection tests must pass (blocking - no merges if these fail)
-- Coverage for `internal/services/crisis.go` must be ≥ 90%
-- Therapy mode crisis tests must pass (blocking - same severity as Priority 1)
-- Layered crisis tests (Priority 9) must pass (blocking - same severity)
+- `pnpm test` (all TS packages) and `pytest services/ml` must pass
+- EDL integrity tests (Priority 1) must pass — blocking, no merges if these fail
+- Reference-replication legal-boundary tests (Priority 6) must pass once Phase 3 lands —
+  blocking, same severity as Priority 1
+- Coverage for `apps/api/src/services/edl` must be ≥ 90%
+- `pnpm typecheck` / `mypy services/ml` must pass
