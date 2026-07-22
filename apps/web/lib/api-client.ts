@@ -1,0 +1,61 @@
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
+
+export type Project = { id: string; user_id: string; name: string; current_edl_version_id: string | null };
+export type Media = {
+  id: string;
+  project_id: string;
+  storage_key: string;
+  duration_sec: number | null;
+  status: "pending" | "processing" | "ready" | "failed";
+  error_msg: string | null;
+};
+export type RenderJob = {
+  id: string;
+  status: "queued" | "processing" | "completed" | "failed";
+  output_key: string | null;
+  error_msg: string | null;
+};
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
+  });
+  if (!res.ok) throw new Error(`${path} -> ${res.status}: ${await res.text()}`);
+  if (res.status === 204) return undefined as T;
+  return res.json();
+}
+
+export const api = {
+  createProject: (userId: string, name: string) =>
+    request<Project>("/projects", { method: "POST", body: JSON.stringify({ user_id: userId, name }) }),
+
+  listMedia: (projectId: string) => request<Media[]>(`/media?project_id=${projectId}`),
+
+  presign: (projectId: string, filename: string) =>
+    request<{ upload_url: string; media_key: string }>("/media/presign", {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId, filename }),
+    }),
+
+  createMedia: (projectId: string, mediaKey: string) =>
+    request<Media>("/media", { method: "POST", body: JSON.stringify({ project_id: projectId, media_key: mediaKey }) }),
+
+  getMedia: (mediaId: string) => request<Media>(`/media/${mediaId}`),
+
+  applyOperation: (projectId: string, operation: unknown) =>
+    request<{ edl: unknown; edlVersionId: string }>(`/projects/${projectId}/edl`, {
+      method: "PATCH",
+      body: JSON.stringify({ operation }),
+    }),
+
+  createRender: (projectId: string) =>
+    request<RenderJob>(`/projects/${projectId}/renders`, { method: "POST", body: JSON.stringify({ export_settings: {} }) }),
+
+  getRender: (renderId: string) => request<RenderJob>(`/renders/${renderId}`),
+
+  async uploadFile(uploadUrl: string, file: File): Promise<void> {
+    const res = await fetch(uploadUrl, { method: "PUT", body: file });
+    if (!res.ok) throw new Error(`upload failed: ${res.status}`);
+  },
+};
