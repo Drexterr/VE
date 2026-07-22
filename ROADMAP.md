@@ -7,7 +7,7 @@ should end with something demoable end-to-end, not a pile of half-finished piece
 
 | Phase | Name | Status |
 |---|---|---|
-| 0 | Smart Assist | 🚧 In Progress |
+| 0 | Smart Assist | 🚧 In Progress — scaffold + upload/render pipeline built, ML pipelines still stubbed |
 | 1 | Prompt-Driven Auto-Edit | ⬜ Not Started |
 | 2 | Iterative Refinement + Full NLE Parity | ⬜ Not Started |
 | 3 | Reference-Video Replication | ⬜ Not Started (needs legal sign-off first — see DECISIONS.md ADR-002) |
@@ -24,25 +24,39 @@ Scope: auto-transcription, auto-captions, auto-highlight of best clips, apply-a-
 free-form prompting yet.
 
 Build tasks:
-- [ ] Monorepo scaffold: `apps/web`, `apps/api`, `services/ml`, `packages/edl-schema`,
+- [x] Monorepo scaffold: `apps/web`, `apps/api`, `services/ml`, `packages/edl-schema`,
       docker-compose (Postgres, Redis, MinIO)
-- [ ] EDL schema v0 (`packages/edl-schema`) — tracks, clips, effects, keyframes, text, captions
-- [ ] DB migrations: `users`, `projects`, `media`, `media_analysis`, `edl_versions`,
+- [x] EDL schema v0 (`packages/edl-schema`) — tracks, clips, effects, keyframes, text, captions,
+      plus the full SRD §7 tool set as a validated `Operation` union and a pure
+      `applyOperation` mutation function (Priority-1 tests in TESTING.md passing)
+- [x] DB migrations: `users`, `projects`, `media`, `media_analysis`, `edl_versions`,
       `edl_operations`, `presets`, `render_jobs`, `credits_ledger`
-- [ ] Media upload pipeline: presign → direct-to-storage PUT → `POST /media` → `ingest` job
-- [ ] ML sidecar: FastAPI skeleton, Redis job consumer, callback to API
-- [ ] ASR pipeline (faster-whisper, word-level timestamps) — FR-2
-- [ ] Scene/shot boundary detection (PySceneDetect) — FR-2
-- [ ] Auto-caption generation from transcript, styleable presets (karaoke, bold pop-on) — FR-8
+- [x] Media upload pipeline: presign → direct-to-storage PUT → `POST /media` → `ingest` job
+      (plain Redis LPUSH/BRPOP across the TS/Python boundary, not BullMQ — see
+      `apps/api/src/queue/index.ts`)
+- [x] ML sidecar: FastAPI skeleton, Redis BRPOP ingest consumer, callback to API
+- [ ] ASR pipeline (faster-whisper, word-level timestamps) — FR-2. **Stubbed**
+      (`services/ml/pipelines/asr.py` defines the `Word` contract, returns `[]`)
+- [ ] Scene/shot boundary detection (PySceneDetect) — FR-2. **Stubbed** (returns one
+      whole-clip scene)
+- [ ] Auto-caption generation from transcript, styleable presets (karaoke, bold pop-on) — FR-8.
+      Render compiler can burn in a caption track (`compile.ts`), but nothing populates one
+      from a transcript yet — blocked on real ASR above
 - [ ] Auto-highlight: rank clips/segments by a simple heuristic (speech density, scene-cut
-      density) — no LLM required yet, this is Phase 0's "smart" without the agent
+      density) — not started
 - [ ] Preset data model + a handful of seeded presets (pacing template, caption style,
-      transition pack) — FR-6, ADR-006
-- [ ] `apply_preset` as a direct EDL mutation (no agent loop yet — presets apply deterministically)
-- [ ] FFmpeg render worker: EDL → filter graph → Reels-spec export (9:16, bitrate, duration) — FR-9
-- [ ] Minimal web UI: upload, apply preset, preview, download
-- [ ] Credits ledger wired to render jobs (NFR-2) — even if pricing isn't finalized, the
-      tracking must exist before Phase 1 adds agent-turn costs
+      transition pack) — FR-6, ADR-006. Table exists (migration), no seed data or apply path yet
+- [ ] `apply_preset` as a direct EDL mutation — not started (depends on preset data above)
+- [x] FFmpeg render worker: EDL → filter graph → Reels-spec export — **Phase 0 subset only**:
+      single video track, sequential concat + trim, scale/crop to 9:16, caption drawtext.
+      No transitions, keyframed transforms, chroma key, or speed ramps in the compiler yet
+      (those are real EDL fields already, per the schema — compiler support lands as Phase 1/2
+      tool calls need them)
+- [x] Minimal web UI: upload, watch ingest status, trigger a render, see render status —
+      **no preset picker yet** (no presets exist), **no download link wired** (render exposes
+      `output_key`, not yet a signed download URL)
+- [ ] Credits ledger wired to render jobs (NFR-2) — table exists, nothing debits it yet.
+      **Must land before Phase 1** per ADR-008, since agent turns add a second cost source
 
 **Exit criteria:** a user can upload raw clips, pick a preset, and download a captioned,
 correctly-formatted Reels export — with zero free-text prompting.
