@@ -6,8 +6,12 @@ boto3==1.35.9
 httpx==0.27.2
 pydantic==2.8.2
 
-# Real model pipelines (faster-whisper for ASR, PySceneDetect for shot boundaries, librosa for
-# beat detection, mediapipe/insightface for face detection) are intentionally NOT pinned here
-# yet — see ROADMAP.md Phase 0. Add them to pipelines/*.py one at a time as each pipeline moves
-# from stub to real implementation; they're large downloads and shouldn't block getting the
-# service skeleton, queue wiring, and API contract running first.
+# Real model pipelines, verified working against checked-in fixtures (tests/fixtures/,
+# tests/test_scenes.py, tests/test_asr.py):
+scenedetect==0.7.1
+opencv-python-headless
+faster-whisper
+
+# librosa (beat detection) and mediapipe/insightface (face detection) are NOT added yet —
+# those pipelines are Phase 1 scope per ROADMAP.md, not Phase 0. Add them when that phase
+# starts; see requirements-dev.txt for test-only dependencies.

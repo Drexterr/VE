@@ -7,7 +7,7 @@ should end with something demoable end-to-end, not a pile of half-finished piece
 
 | Phase | Name | Status |
 |---|---|---|
-| 0 | Smart Assist | 🚧 In Progress — scaffold + upload/render pipeline built, ML pipelines still stubbed |
+| 0 | Smart Assist | 🚧 In Progress — upload → analyze → apply preset → render → download works end-to-end on a single clip; still needs multi-clip presets, a real timeline UI, and non-`pacing` preset categories |
 | 1 | Prompt-Driven Auto-Edit | ⬜ Not Started |
 | 2 | Iterative Refinement + Full NLE Parity | ⬜ Not Started |
 | 3 | Reference-Video Replication | ⬜ Not Started (needs legal sign-off first — see DECISIONS.md ADR-002) |
@@ -35,28 +35,32 @@ Build tasks:
       (plain Redis LPUSH/BRPOP across the TS/Python boundary, not BullMQ — see
       `apps/api/src/queue/index.ts`)
 - [x] ML sidecar: FastAPI skeleton, Redis BRPOP ingest consumer, callback to API
-- [ ] ASR pipeline (faster-whisper, word-level timestamps) — FR-2. **Stubbed**
-      (`services/ml/pipelines/asr.py` defines the `Word` contract, returns `[]`)
-- [ ] Scene/shot boundary detection (PySceneDetect) — FR-2. **Stubbed** (returns one
-      whole-clip scene)
-- [ ] Auto-caption generation from transcript, styleable presets (karaoke, bold pop-on) — FR-8.
-      Render compiler can burn in a caption track (`compile.ts`), but nothing populates one
-      from a transcript yet — blocked on real ASR above
-- [ ] Auto-highlight: rank clips/segments by a simple heuristic (speech density, scene-cut
-      density) — not started
-- [ ] Preset data model + a handful of seeded presets (pacing template, caption style,
-      transition pack) — FR-6, ADR-006. Table exists (migration), no seed data or apply path yet
-- [ ] `apply_preset` as a direct EDL mutation — not started (depends on preset data above)
+- [x] ASR pipeline (faster-whisper, word-level timestamps) — FR-2. Real implementation in
+      `services/ml/pipelines/asr.py`, verified against a checked-in speech fixture
+      (`tests/fixtures/speech_hello.wav`, `tests/test_asr.py`)
+- [x] Scene/shot boundary detection (PySceneDetect) — FR-2. Real implementation in
+      `services/ml/pipelines/scenes.py`, verified against checked-in fixtures
+      (`tests/test_scenes.py`)
+- [x] Auto-caption generation from transcript, styleable presets (karaoke, bold pop-on) — FR-8.
+      `apps/api/src/services/captions/build.ts`, wired into preset application
+- [x] Auto-highlight: rank clips/segments by a simple heuristic (speech density) — not
+      scene-cut density (dropped that half of the original heuristic — see note below)
+- [x] Preset data model + a handful of seeded presets (pacing template) — FR-6, ADR-006.
+      `migrations/000002_seed_presets.sql` seeds 2 presets; **caption_style/transition_pack/
+      framing categories still have zero presets**, only `pacing` does
+- [x] `apply_preset` — `apps/api/src/services/presets/apply.ts`. Decomposes into the same
+      primitive EDL operations the Phase 1 agent will use (ADR-010), each logged individually
+      (ADR-005). **Phase 0 simplification**: only draws from the project's first ready media
+      item — multi-clip highlight reels are Phase 1+ (needs agent-level sequencing judgment)
 - [x] FFmpeg render worker: EDL → filter graph → Reels-spec export — **Phase 0 subset only**:
       single video track, sequential concat + trim, scale/crop to 9:16, caption drawtext.
       No transitions, keyframed transforms, chroma key, or speed ramps in the compiler yet
       (those are real EDL fields already, per the schema — compiler support lands as Phase 1/2
       tool calls need them)
-- [x] Minimal web UI: upload, watch ingest status, trigger a render, see render status —
-      **no preset picker yet** (no presets exist), **no download link wired** (render exposes
-      `output_key`, not yet a signed download URL)
-- [ ] Credits ledger wired to render jobs (NFR-2) — table exists, nothing debits it yet.
-      **Must land before Phase 1** per ADR-008, since agent turns add a second cost source
+- [x] Minimal web UI: upload, apply a preset, watch ingest/render status, download the result
+- [x] Credits ledger wired to render jobs (NFR-2) — `services/credits.ts` +
+      `services/render/create-job.ts`: balance checked and debited atomically with render_jobs
+      creation, 402 on insufficient credits, never queues a job for a debit that didn't commit
 
 **Exit criteria:** a user can upload raw clips, pick a preset, and download a captioned,
 correctly-formatted Reels export — with zero free-text prompting.

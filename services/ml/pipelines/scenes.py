@@ -1,9 +1,9 @@
-"""Shot/scene boundary detection (FR-2).
-
-STUB: real implementation should use PySceneDetect (see requirements.txt note).
-"""
+"""Shot/scene boundary detection (FR-2)."""
 
 from typing import TypedDict
+
+from scenedetect import SceneManager, open_video
+from scenedetect.detectors import ContentDetector
 
 
 class Scene(TypedDict):
@@ -12,7 +12,15 @@ class Scene(TypedDict):
 
 
 def detect_scenes(video_path: str, duration_sec: float) -> list[Scene]:
-    # TODO(Phase 0): replace with PySceneDetect content-aware detection.
-    # Placeholder: treat the whole clip as one scene so downstream code has a valid,
-    # non-empty structure to work against before the real detector is wired in.
-    return [{"start_sec": 0.0, "end_sec": duration_sec}]
+    video = open_video(video_path)
+    scene_manager = SceneManager()
+    scene_manager.add_detector(ContentDetector())
+    scene_manager.detect_scenes(video)
+    detected = scene_manager.get_scene_list()
+
+    if not detected:
+        # No cuts found (or a single static shot) — treat the whole clip as one scene rather
+        # than returning an empty, unusable list.
+        return [{"start_sec": 0.0, "end_sec": duration_sec}]
+
+    return [{"start_sec": start.seconds, "end_sec": end.seconds} for start, end in detected]
