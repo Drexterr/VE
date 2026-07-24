@@ -46,7 +46,7 @@ const worker = new Worker(
       }
 
       const outputPath = join(tmpDir, "output.mp4");
-      const compiled = compileEDL(edl, mediaPathByClipMediaId, outputPath);
+      const compiled = compileEDL(edl, mediaPathByClipMediaId, outputPath, tmpDir);
       await runFFmpeg(compiled);
 
       const outputKey = `renders/${render_job_id}.mp4`;

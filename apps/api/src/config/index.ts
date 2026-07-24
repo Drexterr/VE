@@ -10,7 +10,7 @@ function required(name: string, fallback?: string): string {
 
 export const config = {
   port: Number(process.env.PORT ?? 4000),
-  databaseUrl: required("DATABASE_URL", "postgres://reels:reels@localhost:5432/reels_editor"),
+  databaseUrl: required("DATABASE_URL", "postgres://reels:reels@localhost:55432/reels_editor"),
   redisUrl: required("REDIS_URL", "redis://localhost:6379"),
   s3: {
     endpoint: required("S3_ENDPOINT", "http://localhost:9000"),

@@ -45,7 +45,14 @@ def process_job(payload: dict) -> None:
 
             post_analysis(media_id, transcript, scenes, tags, beats, faces)
         except Exception as exc:  # noqa: BLE001 — any pipeline failure marks media failed, never half-applies
-            post_failure(media_id, str(exc))
+            try:
+                post_failure(media_id, str(exc))
+            except Exception as callback_exc:  # noqa: BLE001
+                # The API itself is unreachable (confirmed live: this happened when the API
+                # process had crashed). Nothing more we can do for this job — the media row
+                # stays "pending" rather than getting a wrong status — but this consumer must
+                # keep running for the next job rather than die here too.
+                print(f"[consumer] could not report failure for {media_id}: {callback_exc}")
 
 
 def run() -> None:
@@ -53,8 +60,15 @@ def run() -> None:
     print("ingest consumer started, waiting for jobs...")
     while True:
         _, raw = client.brpop(INGEST_QUEUE_KEY)
-        payload = json.loads(raw)
-        process_job(payload)
+        try:
+            payload = json.loads(raw)
+            process_job(payload)
+        except Exception as exc:  # noqa: BLE001 — one bad job must never kill the consumer loop
+            # Per ARCHITECTURE.md's stateless-worker design, a crashed worker should lose
+            # nothing recoverable — but BRPOP is a destructive pop, so a job that fails here
+            # (not inside process_job's own try/except, e.g. bad JSON) is simply lost, not
+            # retried. Logging it is the best available signal until a dead-letter queue exists.
+            print(f"[consumer] unhandled error processing job: {exc}")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ should end with something demoable end-to-end, not a pile of half-finished piece
 
 | Phase | Name | Status |
 |---|---|---|
-| 0 | Smart Assist | 🚧 In Progress — upload → analyze → apply preset → render → download works end-to-end on a single clip; still needs multi-clip presets, a real timeline UI, and non-`pacing` preset categories |
+| 0 | Smart Assist | 🚧 In Progress — upload → analyze → apply preset → render → download **verified working live** against real Postgres/Redis/MinIO (`docker compose up -d`), including a correctly-spec'd 1080×1920 output with burned-in captions; still needs multi-clip presets, a real timeline UI, and non-`pacing` preset categories |
 | 1 | Prompt-Driven Auto-Edit | ⬜ Not Started |
 | 2 | Iterative Refinement + Full NLE Parity | ⬜ Not Started |
 | 3 | Reference-Video Replication | ⬜ Not Started (needs legal sign-off first — see DECISIONS.md ADR-002) |

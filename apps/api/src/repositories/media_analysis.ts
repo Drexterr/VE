@@ -1,4 +1,5 @@
 import { pool } from "../db/pool.js";
+import { toJsonb } from "../db/json.js";
 
 export type MediaAnalysisRow = {
   media_id: string;
@@ -36,7 +37,14 @@ export async function saveMediaAnalysis(input: MediaAnalysisInput): Promise<void
        ON CONFLICT (media_id) DO UPDATE SET
          transcript = EXCLUDED.transcript, scenes = EXCLUDED.scenes, tags = EXCLUDED.tags,
          beats = EXCLUDED.beats, faces = EXCLUDED.faces`,
-      [input.media_id, input.transcript ?? null, input.scenes ?? null, input.tags ?? null, input.beats ?? null, input.faces ?? null],
+      [
+        input.media_id,
+        toJsonb(input.transcript),
+        toJsonb(input.scenes),
+        toJsonb(input.tags),
+        toJsonb(input.beats),
+        toJsonb(input.faces),
+      ],
     );
     await client.query("UPDATE media SET status = 'ready', updated_at = now() WHERE id = $1", [input.media_id]);
     await client.query("COMMIT");

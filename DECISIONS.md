@@ -179,3 +179,61 @@ let the two drift out of sync over time.
 **Do not:** Add a "fast path" that writes directly to `edl_versions.edl` from the timeline UI
 without going through tool-call validation, even for performance reasons — validate the
 performance concern first; correctness of the single mutation path is the higher priority.
+
+---
+
+## ADR-011: Every Express Route Handler Is Wrapped in `asyncHandler`
+
+**Decision:** Every `async` Express route handler in `apps/api` is wrapped with
+`middleware/async-handler.ts`'s `asyncHandler()` before being registered on a router.
+
+**Why:** Express 4 does not await async handlers or catch their promise rejections. Confirmed
+live: an unhandled rejection inside one async route handler crashed the *entire* API process,
+not just that one request — a single malformed request took the whole service down. `asyncHandler`
+forwards the rejection to `next(err)` so it reaches the error-handling middleware in `app.ts`
+instead. A `process.on("unhandledRejection", ...)` logger in `server.ts` is defense in depth for
+anything that still slips through, not a substitute for wrapping every handler.
+
+**Do not:** Register a route handler with `async (req, res) => {...}` directly on a router.
+Always go through `asyncHandler`. If this project ever migrates to Express 5 (which awaits async
+handlers natively), this ADR and the wrapper can be retired — but don't drop the wrapper
+preemptively while still on Express 4.
+
+---
+
+## ADR-012: All `jsonb` Column Writes Go Through `toJsonb()`
+
+**Decision:** Every value written to a Postgres `jsonb` column via a parameterized `pg` query is
+passed through `db/json.ts`'s `toJsonb()` first, never passed raw.
+
+**Why:** `node-postgres` only calls `JSON.stringify()` automatically for plain JS objects. A JS
+*array* passed as a query parameter is instead serialized as a **Postgres array literal**
+(`pg`'s default behavior for `Array.isArray(value)`), which is a different, incompatible format
+for a `jsonb` column. Confirmed live: writing a `Word[]` transcript array this way corrupted the
+insert with "invalid input syntax for type json" — and because that error was thrown inside an
+unguarded async handler (see ADR-011), it crashed the whole API. Objects happened to work by
+luck (EDL documents, tool-call args); arrays (transcripts, scenes, tags, face tracks) did not.
+
+**Do not:** Pass a JS value directly as a `pg` query parameter for a `jsonb` column, even if it
+"happens to be an object today" — a field that starts as an object can become array-shaped later,
+and the failure mode is silent corruption followed by a crash, not a type error at the call site.
+
+---
+
+## ADR-013: The Ingest Consumer's Main Loop Never Lets One Job Kill the Process
+
+**Decision:** `services/ml/job_queue/consumer.py`'s `run()` loop wraps each `process_job()` call
+in its own `try/except`, and `process_job()`'s own failure path (`post_failure`) is itself
+wrapped so a failure *reporting* a failure can't propagate either.
+
+**Why:** Confirmed live, in sequence: the API crashed on a bad request (ADR-011/012's bug) →
+the consumer's `post_analysis` call failed to connect → its except-block fallback
+(`post_failure`) *also* failed to connect (API was fully down) → that second, unguarded
+exception propagated out of `process_job()` and killed the consumer's main loop entirely. Per
+ARCHITECTURE.md's stateless-worker design, one bad job should degrade gracefully, not take the
+whole worker down — especially since `BRPOP` is a destructive pop, so a job that dies here is
+lost outright, not retried by another worker.
+
+**Do not:** Let any code path inside the main consumer loop propagate an exception past `run()`.
+If you add a new failure-reporting call (a dead-letter queue, a metrics ping), wrap it too —
+the lesson here is specifically that failure-handling code needs its own failure handling.

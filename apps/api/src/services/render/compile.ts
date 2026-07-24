@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Clip, EDL, Track } from "@reels/edl-schema";
 
 export type CompiledRender = {
@@ -8,6 +10,21 @@ export type CompiledRender = {
 };
 
 /**
+ * ffmpeg's filtergraph single-quote parsing does not support backslash-escaped quotes the way a
+ * shell does — there is no in-quote escape for `'` itself. A caption straight from real speech
+ * WILL contain apostrophes ("let's", "it's") and would break out of `text='...'` mid-filter,
+ * desyncing the rest of the graph (confirmed live: this crashed a render with an opaque "No
+ * such filter: '2.08'" error — a fragment of the *next* filter's arguments, misparsed after the
+ * stray quote). `textfile=` sidesteps the whole escaping problem: the filtergraph only ever
+ * contains a controlled temp-file path, never arbitrary caption content.
+ */
+function escapeFilterPath(path: string): string {
+  // ffmpeg treats ':' as a filtergraph special char, which breaks Windows paths like "C:\...";
+  // forward slashes avoid needing to also escape backslashes.
+  return path.replace(/\\/g, "/").replace(/:/g, "\\:");
+}
+
+/**
  * EDL -> ffmpeg CLI args. Phase 0 scope only (ROADMAP.md): sequential concatenation of a single
  * video track's clips (in array order, ignoring overlaps on start_time_sec — that needs real
  * multi-track compositing, which is Phase 1/2), scaled/padded to the Reels 9:16 spec, plus
@@ -15,7 +32,12 @@ export type CompiledRender = {
  * cutout are NOT compiled here yet — they're added as this function grows through the roadmap,
  * per ARCHITECTURE.md "Render Engine".
  */
-export function compileEDL(edl: EDL, mediaPathByClipMediaId: Map<string, string>, outputPath: string): CompiledRender {
+export function compileEDL(
+  edl: EDL,
+  mediaPathByClipMediaId: Map<string, string>,
+  outputPath: string,
+  tmpDir: string,
+): CompiledRender {
   const videoTrack = edl.tracks.find((t: Track) => t.kind === "video");
   const captionTrack = edl.tracks.find((t: Track) => t.kind === "caption");
 
@@ -48,10 +70,11 @@ export function compileEDL(edl: EDL, mediaPathByClipMediaId: Map<string, string>
   let finalVideoLabel = "concatv";
   if (captionTrack) {
     captionTrack.clips.forEach((clip: Clip, i: number) => {
-      const text = (clip.text?.text ?? "").replace(/'/g, "\\'").replace(/:/g, "\\:");
+      const captionFilePath = join(tmpDir, `caption_${i}.txt`);
+      writeFileSync(captionFilePath, clip.text?.text ?? "", "utf-8");
       const nextLabel = `cap${i}`;
       filters.push(
-        `[${finalVideoLabel}]drawtext=text='${text}':enable='between(t,${clip.start_time_sec},${clip.start_time_sec + (clip.out_point_sec - clip.in_point_sec)})':x=(w-text_w)/2:y=h-200:fontsize=48:fontcolor=white[${nextLabel}]`,
+        `[${finalVideoLabel}]drawtext=textfile='${escapeFilterPath(captionFilePath)}':enable='between(t,${clip.start_time_sec},${clip.start_time_sec + (clip.out_point_sec - clip.in_point_sec)})':x=(w-text_w)/2:y=h-200:fontsize=48:fontcolor=white[${nextLabel}]`,
       );
       finalVideoLabel = nextLabel;
     });

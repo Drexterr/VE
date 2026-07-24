@@ -1,4 +1,5 @@
 import { pool } from "../db/pool.js";
+import { toJsonb } from "../db/json.js";
 import type { EDL } from "@reels/edl-schema";
 
 export type EDLVersionRow = { id: string; project_id: string; edl: EDL; created_by: "agent" | "user" };
@@ -33,13 +34,13 @@ export async function commitEDLVersion(params: {
     await client.query("BEGIN");
     const { rows } = await client.query<EDLVersionRow>(
       "INSERT INTO edl_versions (project_id, edl, created_by) VALUES ($1, $2, $3) RETURNING id, project_id, edl, created_by",
-      [params.projectId, params.edl, params.actor],
+      [params.projectId, toJsonb(params.edl), params.actor],
     );
     const version = rows[0];
     await client.query(
       `INSERT INTO edl_operations (project_id, edl_version_id, actor, tool, args, reasoning)
        VALUES ($1, $2, $3, $4, $5, $6)`,
-      [params.projectId, version.id, params.actor, params.tool, params.args, params.reasoning ?? null],
+      [params.projectId, version.id, params.actor, params.tool, toJsonb(params.args), params.reasoning ?? null],
     );
     await client.query("UPDATE projects SET current_edl_version_id = $1, updated_at = now() WHERE id = $2", [
       version.id,

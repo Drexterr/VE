@@ -1,4 +1,5 @@
 import { pool } from "../../db/pool.js";
+import { toJsonb } from "../../db/json.js";
 import { getCurrentEDL } from "../../repositories/edl.js";
 import type { RenderJobRow } from "../../repositories/render_jobs.js";
 import { renderQueue } from "../../queue/index.js";
@@ -30,7 +31,7 @@ export async function createRenderJobWithCredits(params: {
       `INSERT INTO render_jobs (project_id, edl_version_id, export_settings)
        VALUES ($1, $2, $3)
        RETURNING id, project_id, edl_version_id, status, export_settings, output_key, error_msg`,
-      [params.projectId, current.id, params.exportSettings],
+      [params.projectId, current.id, toJsonb(params.exportSettings)],
     );
     const job = rows[0];
     await debitCredits(client, params.userId, RENDER_COST_CREDITS, "render", job.id);

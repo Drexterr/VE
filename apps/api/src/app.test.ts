@@ -1,0 +1,88 @@
+import { randomUUID } from "node:crypto";
+import request from "supertest";
+import { afterAll, describe, expect, it } from "vitest";
+import { createApp } from "./app.js";
+import { pool } from "./db/pool.js";
+
+// Route-wiring regression test. Found live: POST /projects/:projectId/renders was actually
+// registered as POST /:projectId/renders (renders.ts's route pattern didn't include the
+// "/projects" prefix its mount-at-"/" setup needed), so every call 404'd with Express's default
+// "Cannot POST ..." page — but every *service-level* test (create-job.test.ts) called
+// createRenderJobWithCredits() directly and never touched Express routing at all, so it never
+// caught this. Only a real HTTP request through the real app object can.
+//
+// Requires a real Postgres reachable at DATABASE_URL, migrated (per TESTING.md, never mocked).
+
+function isExpressDefault404(res: request.Response): boolean {
+  return res.status === 404 && typeof res.text === "string" && res.text.includes("Cannot ");
+}
+
+async function seedUserAndProject(): Promise<{ userId: string; projectId: string }> {
+  const { rows: userRows } = await pool.query(
+    "INSERT INTO users (email, password_hash, credits_balance) VALUES ($1, 'test', 1000) RETURNING id",
+    [`${randomUUID()}@test.local`],
+  );
+  const userId = userRows[0].id;
+  const { rows: projectRows } = await pool.query("INSERT INTO projects (user_id, name) VALUES ($1, 'wiring-test') RETURNING id", [
+    userId,
+  ]);
+  return { userId, projectId: projectRows[0].id };
+}
+
+describe("route wiring — every documented endpoint actually matches its intended path", () => {
+  const app = createApp();
+
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("GET /health", async () => {
+    const res = await request(app).get("/health");
+    expect(res.status).toBe(200);
+  });
+
+  it("POST /projects", async () => {
+    const res = await request(app).post("/projects").send({ user_id: randomUUID(), name: "x" });
+    // 500 (FK violation on a fake user_id) is fine here — the point is the route matched at all,
+    // not that this specific request succeeds.
+    expect(isExpressDefault404(res)).toBe(false);
+  });
+
+  it("POST /media/presign", async () => {
+    const res = await request(app).post("/media/presign").send({ project_id: "x", filename: "a.mp4" });
+    expect(isExpressDefault404(res)).toBe(false);
+  });
+
+  it("GET /projects/:projectId/edl", async () => {
+    const res = await request(app).get(`/projects/${randomUUID()}/edl`);
+    expect(isExpressDefault404(res)).toBe(false);
+  });
+
+  it("POST /projects/:projectId/renders — the exact path that was broken", async () => {
+    const { projectId } = await seedUserAndProject();
+    const res = await request(app).post(`/projects/${projectId}/renders`).send({ export_settings: {} });
+    expect(isExpressDefault404(res)).toBe(false);
+    // With a freshly-created project (no EDL committed beyond init), this should reach our own
+    // 409 handler (NoEDLError) or succeed — either way, proof the route itself matched.
+    expect([201, 402, 409]).toContain(res.status);
+  });
+
+  it("GET /renders/:id — route matches, then our own JSON 404 for the unknown id (not Express's default)", async () => {
+    const res = await request(app).get(`/renders/${randomUUID()}`);
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "not found" });
+  });
+
+  it("GET /presets", async () => {
+    const res = await request(app).get("/presets");
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body)).toBe(true);
+  });
+
+  it("POST /presets/:presetId/apply", async () => {
+    const { projectId } = await seedUserAndProject();
+    const res = await request(app).post("/presets/quick_hook_15s/apply").send({ project_id: projectId });
+    expect(isExpressDefault404(res)).toBe(false);
+  });
+});

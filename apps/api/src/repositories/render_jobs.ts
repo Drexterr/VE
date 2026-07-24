@@ -10,16 +10,6 @@ export type RenderJobRow = {
   error_msg: string | null;
 };
 
-export async function createRenderJob(projectId: string, edlVersionId: string, exportSettings: unknown): Promise<RenderJobRow> {
-  const { rows } = await pool.query<RenderJobRow>(
-    `INSERT INTO render_jobs (project_id, edl_version_id, export_settings)
-     VALUES ($1, $2, $3)
-     RETURNING id, project_id, edl_version_id, status, export_settings, output_key, error_msg`,
-    [projectId, edlVersionId, exportSettings],
-  );
-  return rows[0];
-}
-
 export async function getRenderJob(id: string): Promise<RenderJobRow | null> {
   const { rows } = await pool.query<RenderJobRow>(
     "SELECT id, project_id, edl_version_id, status, export_settings, output_key, error_msg FROM render_jobs WHERE id = $1",

@@ -92,6 +92,17 @@ TestRender_AICutout_SeparatelyCredited // apply_ai_background_removal in the EDL
 
 Use a real test Postgres + Redis (see Test Database below), not mocks.
 
+**Route-wiring sanity is its own thing, not covered by calling service functions directly.**
+Found live (`apps/api/src/app.test.ts`): `POST /projects/:projectId/renders` was actually
+registered as `POST /:projectId/renders` — a mount-path/route-pattern mismatch — so every real
+call 404'd. `create-job.test.ts` (which calls `createRenderJobWithCredits()` directly) passed
+the whole time because it never went through Express routing at all. A test that calls the
+service layer proves the service layer works; only a test that sends a real HTTP request through
+the real `app` object proves the *route* is wired to that service layer. Keep both: service-level
+tests for business logic, `app.test.ts`-style supertest requests (one per documented endpoint,
+asserting the response isn't Express's default `Cannot GET/POST ...` 404 page) as a cheap,
+permanent guard against this exact class of bug recurring on any future route.
+
 ```
 TestPresign_ReturnsUploadURL           // POST /media/presign → 200 with upload_url and media_key
 TestCreateMedia_QueuesIngestJob        // POST /media → 201, DB row exists, ingest job enqueued
@@ -101,6 +112,7 @@ TestPatchEDL_ManualEdit_AppliesAndLogs // PATCH /projects/:id/edl → new versio
 TestGetEDL_ReturnsCurrentVersion       // GET reflects current_edl_version_id, not just the latest by created_at
 TestPostRender_InsufficientCredits_402 // insufficient balance → 402, no render_jobs row created
 TestAuth_InvalidJWT                    // missing/malformed Authorization → 401
+TestRouteWiring_EveryEndpointMatchesItsPath // supertest against the real app, per route — see app.test.ts
 ```
 
 ---
@@ -142,11 +154,26 @@ TestPublish_AccountIneligible_ClearError      // non-Business account → clear,
 
 ### Test Database
 
-Real Postgres + Redis for integration tests (`testcontainers` — Node: `testcontainers` npm
-package; Python: `testcontainers-python`). Never mock the database or the queue in integration
-tests — a mocked DB/queue test can pass while the real interaction (e.g., BullMQ job payload
-shape, Postgres JSONB query semantics) is broken. This mirrors the lesson Ode's testing doc
-already learned the hard way.
+Never mock the database or the queue in integration tests — a mocked DB/queue test can pass
+while the real interaction (e.g., BullMQ job payload shape, Postgres JSONB query semantics) is
+broken. This mirrors the lesson Ode's testing doc already learned the hard way, and it's already
+paid off here: the current DB-integration suites (`create-job.test.ts`, `apply.test.ts`,
+`app.test.ts`) caught a real bug — passing a JS array as a raw `pg` query parameter for a jsonb
+column serializes as a Postgres array literal, not JSON, and silently corrupts the value. A
+mocked pg client would never have caught that.
+
+**Current mechanism**: tests connect directly to `DATABASE_URL` / `REDIS_URL`, assuming
+`docker compose up -d` is already running (`apps/api` has no test-time bootstrap of its own —
+run `npm run migrate --workspace apps/api` once against the compose stack first). None of these
+suites truncate between runs yet, so repeated local runs accumulate rows; either truncate
+manually (`TRUNCATE ... RESTART IDENTITY CASCADE`) or move to per-test transactions/
+`testcontainers` (Node: `testcontainers` npm package; Python: `testcontainers-python`) for
+proper isolation — tracked as a gap, not yet built.
+
+**Port conflict note**: `docker-compose.yml` maps Postgres to host port **55432**, not 5432 —
+a native/system Postgres install commonly already owns 5432 on a dev machine, and the failure
+mode is easy to misdiagnose (you get "password authentication failed," which looks like a
+credentials bug, not a "you're talking to the wrong Postgres entirely" bug).
 
 ```ts
 async function setupTestDB(): Promise<Pool> {
