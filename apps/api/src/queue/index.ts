@@ -10,9 +10,15 @@ import { config } from "../config/index.js";
 // (workers/render-worker.ts) are TypeScript. `ingest` crosses the TS/Python boundary
 // (services/ml consumes it), so it deliberately uses a plain Redis list (LPUSH/BRPOP) instead —
 // no BullMQ-compatible client exists on the Python side, and a plain list needs no protocol
-// negotiation between languages. See services/ml/queue/consumer.py for the consumer half.
+// negotiation between languages. See services/ml/job_queue/consumer.py for the consumer half.
 const connection = new IORedis(config.redisUrl, { maxRetriesPerRequest: null });
 const rawRedis = new IORedis(config.redisUrl, { maxRetriesPerRequest: null });
+
+// ioredis emits 'error' on every connection hiccup; an EventEmitter with no 'error' listener
+// throws on the next tick and crashes the process (Node's default behavior). A transient Redis
+// blip must degrade the affected request, not take down the whole API.
+connection.on("error", (err) => console.error("[redis:render-queue]", err.message));
+rawRedis.on("error", (err) => console.error("[redis:ingest-queue]", err.message));
 
 export const renderQueue = new Queue("render", { connection });
 

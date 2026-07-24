@@ -21,6 +21,11 @@ export async function presignUpload(projectId: string, filename: string): Promis
   return { uploadUrl, key };
 }
 
+export async function presignDownload(key: string): Promise<string> {
+  const command = new GetObjectCommand({ Bucket: config.s3.bucket, Key: key });
+  return getSignedUrl(client, command, { expiresIn: 900 });
+}
+
 export async function deleteObject(key: string): Promise<void> {
   await client.send(new DeleteObjectCommand({ Bucket: config.s3.bucket, Key: key }));
 }

@@ -1,21 +1,33 @@
 import { Router } from "express";
-import { getCurrentEDL } from "../repositories/edl.js";
-import { createRenderJob, getRenderJob } from "../repositories/render_jobs.js";
-import { renderQueue } from "../queue/index.js";
+import { getProject } from "../repositories/projects.js";
+import { getRenderJob } from "../repositories/render_jobs.js";
+import { createRenderJobWithCredits, InsufficientCreditsError, NoEDLError } from "../services/render/create-job.js";
+import { presignDownload } from "../services/storage.js";
 
 export const rendersRouter = Router();
 
 rendersRouter.post("/:projectId/renders", async (req, res) => {
-  const current = await getCurrentEDL(req.params.projectId);
-  if (!current) return res.status(409).json({ error: "project has no EDL yet — nothing to render" });
+  const project = await getProject(req.params.projectId);
+  if (!project) return res.status(404).json({ error: "project not found" });
 
-  const job = await createRenderJob(req.params.projectId, current.id, req.body?.export_settings ?? {});
-  await renderQueue.add("render", { render_job_id: job.id });
-  res.status(201).json(job);
+  try {
+    const job = await createRenderJobWithCredits({
+      projectId: req.params.projectId,
+      userId: project.user_id,
+      exportSettings: req.body?.export_settings ?? {},
+    });
+    res.status(201).json({ ...job, download_url: null });
+  } catch (err) {
+    if (err instanceof InsufficientCreditsError) return res.status(402).json({ error: err.message });
+    if (err instanceof NoEDLError) return res.status(409).json({ error: err.message });
+    throw err;
+  }
 });
 
 rendersRouter.get("/renders/:id", async (req, res) => {
   const job = await getRenderJob(req.params.id);
   if (!job) return res.status(404).json({ error: "not found" });
-  res.json(job);
+
+  const download_url = job.status === "completed" && job.output_key ? await presignDownload(job.output_key) : null;
+  res.json({ ...job, download_url });
 });

@@ -1,20 +1,21 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { api, type Media, type Project, type RenderJob } from "@/lib/api-client";
+import { api, type Media, type Preset, type Project, type RenderJob } from "@/lib/api-client";
 
-// Phase 0 scope only (ROADMAP.md): upload clips, watch ingest status, kick off a render.
-// No prompt bar, no timeline UI, no presets UI yet — those are Phase 0's remaining tasks and
-// Phase 1's agent loop.
+// Phase 0 scope only (ROADMAP.md): upload clips, apply a preset, watch ingest status, kick off
+// a render. No prompt bar or timeline UI yet — those are Phase 1's agent loop + manual editor.
 export default function Home() {
   const [userId, setUserId] = useState("");
   const [project, setProject] = useState<Project | null>(null);
   const [media, setMedia] = useState<Media[]>([]);
+  const [presets, setPresets] = useState<Preset[]>([]);
   const [render, setRender] = useState<RenderJob | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     setUserId(localStorage.getItem("dev_user_id") ?? "");
+    api.listPresets().then(setPresets).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -51,6 +52,16 @@ export default function Home() {
       await api.uploadFile(upload_url, file);
       await api.createMedia(project.id, media_key);
       setMedia(await api.listMedia(project.id));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function handleApplyPreset(presetId: string) {
+    if (!project) return;
+    setError(null);
+    try {
+      await api.applyPreset(project.id, presetId);
     } catch (e) {
       setError(String(e));
     }
@@ -121,6 +132,21 @@ export default function Home() {
             </div>
 
             <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+              <h2 className="mb-2 font-medium">Presets</h2>
+              <div className="flex flex-wrap gap-2">
+                {presets.map((p) => (
+                  <button
+                    key={p.id}
+                    className="rounded border border-zinc-300 px-3 py-1.5 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900"
+                    onClick={() => handleApplyPreset(p.id)}
+                  >
+                    {p.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
               <button
                 className="rounded bg-black px-4 py-2 text-white disabled:opacity-40 dark:bg-white dark:text-black"
                 onClick={handleRender}
@@ -130,9 +156,19 @@ export default function Home() {
               {render && (
                 <p className="mt-2 text-sm">
                   Render {render.id}: <span className="font-mono">{render.status}</span>
-                  {render.output_key && ` — ${render.output_key}`}
+                  {render.download_url && (
+                    <>
+                      {" — "}
+                      <a className="underline" href={render.download_url}>
+                        download
+                      </a>
+                    </>
+                  )}
                   {render.error_msg && <span className="text-red-500"> ({render.error_msg})</span>}
                 </p>
+              )}
+              {error?.includes("402") && (
+                <p className="mt-1 text-sm text-amber-600">Insufficient credits — see credits_ledger (ADR-008).</p>
               )}
             </div>
           </>

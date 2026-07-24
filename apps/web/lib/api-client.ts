@@ -9,11 +9,14 @@ export type Media = {
   status: "pending" | "processing" | "ready" | "failed";
   error_msg: string | null;
 };
+export type Preset = { id: string; name: string; category: string; config: Record<string, unknown> };
+
 export type RenderJob = {
   id: string;
   status: "queued" | "processing" | "completed" | "failed";
   output_key: string | null;
   error_msg: string | null;
+  download_url: string | null;
 };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -42,6 +45,14 @@ export const api = {
     request<Media>("/media", { method: "POST", body: JSON.stringify({ project_id: projectId, media_key: mediaKey }) }),
 
   getMedia: (mediaId: string) => request<Media>(`/media/${mediaId}`),
+
+  listPresets: () => request<Preset[]>("/presets"),
+
+  applyPreset: (projectId: string, presetId: string) =>
+    request<{ edlVersionId: string }>(`/presets/${presetId}/apply`, {
+      method: "POST",
+      body: JSON.stringify({ project_id: projectId }),
+    }),
 
   applyOperation: (projectId: string, operation: unknown) =>
     request<{ edl: unknown; edlVersionId: string }>(`/projects/${projectId}/edl`, {

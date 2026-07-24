@@ -1,12 +1,13 @@
 import { Router } from "express";
-import { createProject, getProject } from "../repositories/projects.js";
+import { getProject } from "../repositories/projects.js";
+import { createProjectWithDefaultTimeline } from "../services/projects/create.js";
 
 export const projectsRouter = Router();
 
 projectsRouter.post("/", async (req, res) => {
   const { user_id, name } = req.body ?? {};
   if (!user_id || !name) return res.status(400).json({ error: "user_id and name are required" });
-  const project = await createProject(user_id, name);
+  const project = await createProjectWithDefaultTimeline(user_id, name);
   res.status(201).json(project);
 });
 

@@ -1,5 +1,22 @@
 import { pool } from "../db/pool.js";
 
+export type MediaAnalysisRow = {
+  media_id: string;
+  transcript: unknown;
+  scenes: unknown;
+  tags: unknown;
+  beats: unknown;
+  faces: unknown;
+};
+
+export async function getMediaAnalysis(mediaId: string): Promise<MediaAnalysisRow | null> {
+  const { rows } = await pool.query<MediaAnalysisRow>(
+    "SELECT media_id, transcript, scenes, tags, beats, faces FROM media_analysis WHERE media_id = $1",
+    [mediaId],
+  );
+  return rows[0] ?? null;
+}
+
 export type MediaAnalysisInput = {
   media_id: string;
   transcript?: unknown;
