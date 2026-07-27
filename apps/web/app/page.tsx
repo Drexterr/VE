@@ -1,16 +1,21 @@
 "use client";
 
+import type { EDL, Operation } from "@reels/edl-schema";
 import { useEffect, useState } from "react";
+import { Timeline } from "@/components/timeline/Timeline";
 import { api, type AgentEditResult, type Media, type Preset, type Project, type RenderJob } from "@/lib/api-client";
 
 // Phase 0 (ROADMAP.md): upload clips, apply a preset, watch ingest status, kick off a render.
-// Phase 1 adds the prompt bar below — the agent tool-calling loop, still no manual timeline UI
-// (that's the rest of Phase 1, tracked in ROADMAP.md).
+// Phase 1 adds the prompt bar (agent tool-calling loop) and the Timeline component below —
+// move/trim/split/delete, all going through the same PATCH /projects/:id/edl path as the agent
+// (ADR-010). Waveform display and ripple/roll trim modes are explicitly deferred (see
+// components/timeline/Timeline.tsx and ROADMAP.md).
 export default function Home() {
   const [userId, setUserId] = useState("");
   const [project, setProject] = useState<Project | null>(null);
   const [media, setMedia] = useState<Media[]>([]);
   const [presets, setPresets] = useState<Preset[]>([]);
+  const [edl, setEdl] = useState<EDL | null>(null);
   const [render, setRender] = useState<RenderJob | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
@@ -24,6 +29,7 @@ export default function Home() {
 
   useEffect(() => {
     if (!project) return;
+    api.getEDL(project.id).then(setEdl).catch(() => {});
     const interval = setInterval(() => {
       api.listMedia(project.id).then(setMedia).catch(() => {});
     }, 2000);
@@ -66,6 +72,7 @@ export default function Home() {
     setError(null);
     try {
       await api.applyPreset(project.id, presetId);
+      setEdl(await api.getEDL(project.id));
     } catch (e) {
       setError(String(e));
     }
@@ -76,12 +83,25 @@ export default function Home() {
     setError(null);
     setAgentBusy(true);
     try {
-      setAgentResult(await api.runAgentEdit(project.id, prompt));
+      const result = await api.runAgentEdit(project.id, prompt);
+      setAgentResult(result);
+      setEdl(result.edl);
       setPrompt("");
     } catch (e) {
       setError(String(e));
     } finally {
       setAgentBusy(false);
+    }
+  }
+
+  async function handleTimelineOperation(operation: Operation) {
+    if (!project) return;
+    setError(null);
+    try {
+      const result = await api.applyOperation(project.id, operation);
+      setEdl(result.edl);
+    } catch (e) {
+      setError(String(e));
     }
   }
 
@@ -101,7 +121,8 @@ export default function Home() {
     try {
       const history = await api.getHistory(project.id);
       if (history.length < 2) return; // nothing before the current version to go back to
-      await api.revert(project.id, history[history.length - 2].id);
+      const result = await api.revert(project.id, history[history.length - 2].id);
+      setEdl(result.edl as EDL);
     } catch (e) {
       setError(String(e));
     }
@@ -109,7 +130,7 @@ export default function Home() {
 
   return (
     <div className="min-h-screen bg-zinc-50 p-8 font-sans dark:bg-black dark:text-zinc-50">
-      <main className="mx-auto flex max-w-2xl flex-col gap-6">
+      <main className="mx-auto flex max-w-5xl flex-col gap-6">
         <h1 className="text-2xl font-semibold">Reels AI Editor</h1>
 
         {!project && (
@@ -209,6 +230,15 @@ export default function Home() {
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+              <h2 className="mb-2 font-medium">Timeline</h2>
+              {edl ? (
+                <Timeline edl={edl} onOperation={handleTimelineOperation} />
+              ) : (
+                <p className="text-sm text-zinc-500">Loading…</p>
+              )}
             </div>
 
             <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">

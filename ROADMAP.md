@@ -8,7 +8,7 @@ should end with something demoable end-to-end, not a pile of half-finished piece
 | Phase | Name | Status |
 |---|---|---|
 | 0 | Smart Assist | ✅ Complete — upload → analyze → apply preset → render → download **verified working live** against real Postgres/Redis/MinIO, including a correctly-spec'd 1080×1920 output with burned-in captions. Deferred polish (not exit-criteria blockers): multi-clip presets, non-`pacing` preset categories — tracked as Phase 1/2 follow-ons below |
-| 1 | Prompt-Driven Auto-Edit | 🚧 In Progress |
+| 1 | Prompt-Driven Auto-Edit | ✅ Complete — agent tool-calling loop, real face/beat detection, undo/redo, render_preview, and a working multi-track timeline UI, all verified live. `set_pacing_curve` deliberately deferred (no concrete spec to build against — see below) |
 | 2 | Iterative Refinement + Full NLE Parity | ⬜ Not Started |
 | 3 | Reference-Video Replication | ⬜ Not Started (needs legal sign-off first — see DECISIONS.md ADR-002) |
 | 4 | Direct Publishing + Scale | ⬜ Not Started (Meta App Review to be submitted during Phase 2) |
@@ -67,7 +67,7 @@ correctly-formatted Reels export — with zero free-text prompting. ✅ Met, 202
 
 ---
 
-## Phase 1 — Prompt-Driven Auto-Edit 🚧
+## Phase 1 — Prompt-Driven Auto-Edit ✅
 
 **Goal:** the core "AI controls the editor" value prop, working end-to-end, before adding more
 input types (reference video, iterative refinement) on top of it.
@@ -107,10 +107,16 @@ Build tasks:
 - [x] `edl_operations` reasoning capture wired through every agent tool call — NFR-3, ADR-005.
       Verified in `services/agent/loop.test.ts`: each applied operation's `reasoning` column
       matches the model's stated reasoning for that turn
-- [ ] Full multi-track timeline UI: drag-trim, ripple/roll trim, split, waveform display,
-      multi-track layering — FR-7 (subset), consuming/producing the same tool calls as the agent
-      (ADR-010). **Not started** — the web UI currently only has a prompt bar showing the
-      agent's operation trace as text, no visual timeline
+- [x] Multi-track timeline UI (`apps/web/components/timeline/`) — FR-7 (subset). Multi-track
+      visual layout, drag-to-move, drag-edge-to-trim, click-to-select, delete, and split-at-
+      playhead, all going through the exact same `PATCH /projects/:id/edl` path the agent uses
+      (ADR-010). Pure geometry math (`geometry.ts`) is unit tested (9 tests); the interactive
+      component itself was verified live in a real browser — created a project, ran the stub
+      agent to populate a clip, then move/trim/delete/undo/split each confirmed via the actual
+      resulting EDL over the network, not just visually. **Deliberately not implemented**:
+      ripple/roll trim modes (only independent per-clip trim), and waveform display (would need
+      either client-side audio decoding or a new backend peak-extraction endpoint — neither
+      exists yet; scoped out rather than faked with placeholder bars)
 - [x] Undo/redo via `edl_versions` history — FR-10. `GET /projects/:id/edl/history` +
       `POST /projects/:id/edl/revert` (`services/edl/history.ts`) — revert is purely a
       `current_edl_version_id` repoint, logged to `edl_operations` as a `revert` row for the
@@ -125,7 +131,9 @@ Build tasks:
 
 **Exit criteria:** a user types "cut this into a 30s hype reel, upbeat pacing, my logo at the
 end," the agent builds a real, inspectable timeline, and the user can review/adjust it manually
-before export.
+before export. ✅ Met, 2026-07-27 — verified live end-to-end in a real browser session (agent
+turn → resulting EDL → manual move/trim/split/delete/undo, each confirmed via the network
+response, not just visually).
 
 ---
 

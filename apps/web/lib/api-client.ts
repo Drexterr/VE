@@ -1,3 +1,5 @@
+import type { EDL, Operation } from "@reels/edl-schema";
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 
 export type Project = { id: string; user_id: string; name: string; current_edl_version_id: string | null };
@@ -20,7 +22,7 @@ export type RenderJob = {
 };
 
 export type AgentEditResult = {
-  edl: { tracks: { id: string; kind: string; clips: unknown[] }[] };
+  edl: EDL;
   edlVersionId: string | null;
   operations: { tool: string; args: unknown; reasoning: string | null }[];
   summary: string | null;
@@ -61,8 +63,10 @@ export const api = {
       body: JSON.stringify({ project_id: projectId }),
     }),
 
-  applyOperation: (projectId: string, operation: unknown) =>
-    request<{ edl: unknown; edlVersionId: string }>(`/projects/${projectId}/edl`, {
+  getEDL: (projectId: string) => request<EDL>(`/projects/${projectId}/edl`),
+
+  applyOperation: (projectId: string, operation: Operation) =>
+    request<{ edl: EDL; edlVersionId: string }>(`/projects/${projectId}/edl`, {
       method: "PATCH",
       body: JSON.stringify({ operation }),
     }),
