@@ -1,10 +1,11 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { api, type Media, type Preset, type Project, type RenderJob } from "@/lib/api-client";
+import { api, type AgentEditResult, type Media, type Preset, type Project, type RenderJob } from "@/lib/api-client";
 
-// Phase 0 scope only (ROADMAP.md): upload clips, apply a preset, watch ingest status, kick off
-// a render. No prompt bar or timeline UI yet — those are Phase 1's agent loop + manual editor.
+// Phase 0 (ROADMAP.md): upload clips, apply a preset, watch ingest status, kick off a render.
+// Phase 1 adds the prompt bar below — the agent tool-calling loop, still no manual timeline UI
+// (that's the rest of Phase 1, tracked in ROADMAP.md).
 export default function Home() {
   const [userId, setUserId] = useState("");
   const [project, setProject] = useState<Project | null>(null);
@@ -12,6 +13,9 @@ export default function Home() {
   const [presets, setPresets] = useState<Preset[]>([]);
   const [render, setRender] = useState<RenderJob | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [prompt, setPrompt] = useState("");
+  const [agentBusy, setAgentBusy] = useState(false);
+  const [agentResult, setAgentResult] = useState<AgentEditResult | null>(null);
 
   useEffect(() => {
     setUserId(localStorage.getItem("dev_user_id") ?? "");
@@ -67,6 +71,20 @@ export default function Home() {
     }
   }
 
+  async function handleAgentEdit() {
+    if (!project || !prompt.trim()) return;
+    setError(null);
+    setAgentBusy(true);
+    try {
+      setAgentResult(await api.runAgentEdit(project.id, prompt));
+      setPrompt("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setAgentBusy(false);
+    }
+  }
+
   async function handleRender() {
     if (!project) return;
     setError(null);
@@ -80,7 +98,7 @@ export default function Home() {
   return (
     <div className="min-h-screen bg-zinc-50 p-8 font-sans dark:bg-black dark:text-zinc-50">
       <main className="mx-auto flex max-w-2xl flex-col gap-6">
-        <h1 className="text-2xl font-semibold">Reels AI Editor — Phase 0</h1>
+        <h1 className="text-2xl font-semibold">Reels AI Editor</h1>
 
         {!project && (
           <div className="flex flex-col gap-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
@@ -129,6 +147,41 @@ export default function Home() {
                   </li>
                 ))}
               </ul>
+            </div>
+
+            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+              <h2 className="mb-2 font-medium">Ask the agent</h2>
+              <div className="flex gap-2">
+                <input
+                  className="flex-1 rounded border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleAgentEdit()}
+                  placeholder="e.g. cut this into a 15s hype reel with captions"
+                  disabled={agentBusy}
+                />
+                <button
+                  className="rounded bg-black px-4 py-2 text-sm text-white disabled:opacity-40 dark:bg-white dark:text-black"
+                  onClick={handleAgentEdit}
+                  disabled={agentBusy || !prompt.trim()}
+                >
+                  {agentBusy ? "Thinking…" : "Send"}
+                </button>
+              </div>
+              {agentResult && (
+                <div className="mt-3 flex flex-col gap-1 text-sm">
+                  {agentResult.summary && <p className="italic text-zinc-600 dark:text-zinc-400">{agentResult.summary}</p>}
+                  {agentResult.operations.length === 0 && (
+                    <p className="text-zinc-500">The agent made no changes this turn.</p>
+                  )}
+                  {agentResult.operations.map((op, i) => (
+                    <p key={i} className="text-zinc-600 dark:text-zinc-400">
+                      <span className="font-mono text-xs">{op.tool}</span>
+                      {op.reasoning && <span> — {op.reasoning}</span>}
+                    </p>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">

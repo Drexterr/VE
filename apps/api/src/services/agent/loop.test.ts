@@ -1,0 +1,151 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, describe, expect, it } from "vitest";
+import { pool } from "../../db/pool.js";
+import { createProjectWithDefaultTimeline, DEFAULT_CAPTION_TRACK_ID } from "../projects/create.js";
+import type { AgentClient, AgentMessage, AgentTurnResult } from "./client.js";
+import { InsufficientCreditsError, MAX_AGENT_TURNS, runAgentEdit } from "./loop.js";
+
+// Integration test — requires a real Postgres reachable at DATABASE_URL, migrated (per
+// TESTING.md, never mocked). Uses a mock AgentClient (TESTING.md Priority 3's "mock Claude
+// client injectable via interface") so the loop's control flow is tested without needing a
+// live Anthropic API key or spending real tokens.
+
+async function seedUser(creditsBalance: number): Promise<string> {
+  const { rows } = await pool.query(
+    "INSERT INTO users (email, password_hash, credits_balance) VALUES ($1, 'test', $2) RETURNING id",
+    [`${randomUUID()}@test.local`, creditsBalance],
+  );
+  return rows[0].id;
+}
+
+function textOverlayCall(id: string, text: string) {
+  return {
+    id,
+    name: "add_text_overlay",
+    input: {
+      track_id: DEFAULT_CAPTION_TRACK_ID,
+      clip: {
+        id: `clip-${id}`,
+        media_id: null,
+        in_point_sec: 0,
+        out_point_sec: 1,
+        start_time_sec: 0,
+        effects: [],
+        keyframes: [],
+        text: { text, style_preset: "bold_pop_on" },
+      },
+    },
+  };
+}
+
+/** Scripted mock: returns a fixed sequence of turns, one per call to planTurn. */
+class ScriptedAgentClient implements AgentClient {
+  private turnIndex = 0;
+  constructor(private script: AgentTurnResult[]) {}
+
+  async planTurn(_systemPrompt: string, _messages: AgentMessage[]): Promise<AgentTurnResult> {
+    const result = this.script[this.turnIndex] ?? { toolCalls: [], reasoningText: null, stopReason: "end_turn" };
+    this.turnIndex++;
+    return result;
+  }
+}
+
+/** Mock that never stops calling tools — used to prove the max-turns guard actually bites. */
+class InfiniteAgentClient implements AgentClient {
+  private n = 0;
+  async planTurn(): Promise<AgentTurnResult> {
+    this.n++;
+    return { toolCalls: [textOverlayCall(`call-${this.n}`, `turn ${this.n}`)], reasoningText: `turn ${this.n}`, stopReason: "tool_use" };
+  }
+}
+
+describe("runAgentEdit", () => {
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it("applies a valid tool call through the same performOperation path manual edits use (ADR-010)", async () => {
+    const userId = await seedUser(100);
+    const project = await createProjectWithDefaultTimeline(userId, "agent-test");
+
+    const script: AgentTurnResult[] = [
+      { toolCalls: [textOverlayCall("call-1", "hello from the agent")], reasoningText: "adding a hook line", stopReason: "tool_use" },
+      { toolCalls: [], reasoningText: "done", stopReason: "end_turn" },
+    ];
+
+    const result = await runAgentEdit({
+      projectId: project.id,
+      userId,
+      prompt: "add a caption",
+      client: new ScriptedAgentClient(script),
+    });
+
+    expect(result.operations).toHaveLength(1);
+    expect(result.operations[0].tool).toBe("add_text_overlay");
+    expect(result.summary).toBe("done");
+
+    const captionTrack = result.edl.tracks.find((t) => t.id === DEFAULT_CAPTION_TRACK_ID);
+    expect(captionTrack?.clips).toHaveLength(1);
+
+    const ops = await pool.query("SELECT actor, tool, reasoning FROM edl_operations WHERE project_id = $1 ORDER BY created_at", [
+      project.id,
+    ]);
+    const agentOps = ops.rows.filter((r) => r.actor === "agent");
+    expect(agentOps).toHaveLength(1);
+    expect(agentOps[0].reasoning).toBe("adding a hook line"); // NFR-3 transparency
+  });
+
+  it("rejects an invalid tool call back to the model as a tool_result, never applying it (ARCHITECTURE.md EDL section)", async () => {
+    const userId = await seedUser(100);
+    const project = await createProjectWithDefaultTimeline(userId, "agent-test-invalid");
+
+    const script: AgentTurnResult[] = [
+      {
+        toolCalls: [{ id: "bad-1", name: "trim_clip", input: { clip_id: "nonexistent" } }], // missing new_in/new_out
+        reasoningText: "trying an incomplete trim",
+        stopReason: "tool_use",
+      },
+      { toolCalls: [], reasoningText: "giving up", stopReason: "end_turn" },
+    ];
+
+    const result = await runAgentEdit({
+      projectId: project.id,
+      userId,
+      prompt: "trim something",
+      client: new ScriptedAgentClient(script),
+    });
+
+    expect(result.operations).toHaveLength(0); // never applied
+    const versions = await pool.query("SELECT id FROM edl_versions WHERE project_id = $1", [project.id]);
+    expect(versions.rows).toHaveLength(1); // only the init_project version — no corrupt/partial commit
+  });
+
+  it("stops at MAX_AGENT_TURNS against a client that never stops requesting tool calls", async () => {
+    const userId = await seedUser(1000);
+    const project = await createProjectWithDefaultTimeline(userId, "agent-test-maxturns");
+
+    const result = await runAgentEdit({
+      projectId: project.id,
+      userId,
+      prompt: "keep going forever",
+      client: new InfiniteAgentClient(),
+    });
+
+    expect(result.operations).toHaveLength(MAX_AGENT_TURNS);
+
+    const { rows } = await pool.query("SELECT credits_balance FROM users WHERE id = $1", [userId]);
+    expect(rows[0].credits_balance).toBe(1000 - MAX_AGENT_TURNS); // 1 credit/turn, exactly MAX_AGENT_TURNS turns
+  });
+
+  it("checks and debits credit before calling the model, rejecting before any tool call on insufficient balance", async () => {
+    const userId = await seedUser(0);
+    const project = await createProjectWithDefaultTimeline(userId, "agent-test-no-credits");
+
+    await expect(
+      runAgentEdit({ projectId: project.id, userId, prompt: "anything", client: new InfiniteAgentClient() }),
+    ).rejects.toBeInstanceOf(InsufficientCreditsError);
+
+    const versions = await pool.query("SELECT id FROM edl_versions WHERE project_id = $1", [project.id]);
+    expect(versions.rows).toHaveLength(1); // only init_project — the loop never got to apply anything
+  });
+});

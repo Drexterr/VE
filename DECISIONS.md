@@ -237,3 +237,21 @@ lost outright, not retried by another worker.
 **Do not:** Let any code path inside the main consumer loop propagate an exception past `run()`.
 If you add a new failure-reporting call (a dead-letter queue, a metrics ping), wrap it too —
 the lesson here is specifically that failure-handling code needs its own failure handling.
+
+---
+
+## ADR-014: The Agent's Tool Definitions Are Generated From the EDL Operation Schema, Not Hand-Written
+
+**Decision:** `services/agent/tools.ts` builds the Claude tool-calling definitions by mapping
+over `@reels/edl-schema`'s `OperationSchema.options` and converting each variant to JSON Schema
+via `zod-to-json-schema`, rather than maintaining a separate hand-written tool-definition file.
+
+**Why:** The agent's tools and `performOperation`'s validation (ADR-001/ADR-010) must accept
+*exactly* the same shapes — if they drift, the agent either can't call a tool that exists, or
+can call one whose output the mutation engine then rejects, discovered only at runtime. A single
+schema generating both closes that gap structurally: add a field to `Clip` or a new `Operation`
+variant in `packages/edl-schema`, and the agent's tool set picks it up automatically.
+
+**Do not:** Hand-write or hand-maintain a parallel tool-definition object for the agent. If a
+tool needs a better description than its field names alone convey, add it to
+`tools.ts`'s `TOOL_DESCRIPTIONS` map — don't fork the schema to do it.

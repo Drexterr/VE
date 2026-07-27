@@ -1,5 +1,6 @@
 import cors from "cors";
 import express from "express";
+import { agentRouter } from "./routes/agent.js";
 import { analysisRouter } from "./routes/analysis.js";
 import { edlRouter } from "./routes/edl.js";
 import { mediaRouter } from "./routes/media.js";
@@ -18,6 +19,7 @@ export function createApp() {
   app.use("/media", mediaRouter);
   app.use("/media", analysisRouter); // mounts POST /media/:mediaId/analysis + /failed (ML sidecar callback)
   app.use("/projects", edlRouter); // mounts GET/PATCH /projects/:projectId/edl
+  app.use("/projects", agentRouter); // mounts POST /projects/:projectId/edits
   app.use("/", rendersRouter); // mounts POST /projects/:projectId/renders + GET /renders/:id
   app.use("/presets", presetsRouter);
 

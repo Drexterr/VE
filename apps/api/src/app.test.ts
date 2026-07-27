@@ -85,4 +85,12 @@ describe("route wiring — every documented endpoint actually matches its intend
     const res = await request(app).post("/presets/quick_hook_15s/apply").send({ project_id: projectId });
     expect(isExpressDefault404(res)).toBe(false);
   });
+
+  it("POST /projects/:projectId/edits", async () => {
+    const { projectId } = await seedUserAndProject();
+    const res = await request(app).post(`/projects/${projectId}/edits`).send({ prompt: "add a caption" });
+    // Whatever downstream status this produces (success, 402, or a 500 if no ANTHROPIC_API_KEY/
+    // STUB_AGENT is configured in this environment) is fine — the point is the route matched.
+    expect(isExpressDefault404(res)).toBe(false);
+  });
 });

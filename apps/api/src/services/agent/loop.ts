@@ -1,0 +1,119 @@
+import { emptyEDL, type EDL } from "@reels/edl-schema";
+import { pool } from "../../db/pool.js";
+import { getCurrentEDL } from "../../repositories/edl.js";
+import { listMediaForProject } from "../../repositories/media.js";
+import { getMediaAnalysis, type MediaAnalysisRow } from "../../repositories/media_analysis.js";
+import { performOperation } from "../edl/mutate.js";
+import { AGENT_TURN_COST_CREDITS, debitCredits, InsufficientCreditsError } from "../credits.js";
+import { createAgentClient, type AgentClient, type AgentMessage } from "./client.js";
+import { buildSystemPrompt, buildUserPrompt } from "./prompts.js";
+import { toRawOperation } from "./tools.js";
+
+export { InsufficientCreditsError };
+
+// Loop termination guard (TESTING.md's TestAgent_MaxTurns_Enforced) — a runaway tool-call loop
+// must not burn unbounded credits. Each turn debits AGENT_TURN_COST_CREDITS regardless of how
+// many tool calls it makes, so this also bounds worst-case cost per edit request.
+export const MAX_AGENT_TURNS = 8;
+
+export type AppliedOperation = { tool: string; args: unknown; reasoning: string | null };
+
+export type AgentEditResult = {
+  edl: EDL;
+  edlVersionId: string | null;
+  operations: AppliedOperation[];
+  summary: string | null;
+};
+
+/**
+ * The agent tool-calling loop (ARCHITECTURE.md "Agent Tool-Calling Loop"): given a free-text
+ * prompt, the project's analyzed media, and its current EDL, repeatedly asks the model to call
+ * tools until it stops. Every accepted tool call goes through performOperation — the exact same
+ * validated mutation path manual timeline edits use (ADR-010) — so an agent edit is
+ * indistinguishable, structurally, from a human one. Runs synchronously in the request handler,
+ * not queued (see ARCHITECTURE.md's reasoning: the user is watching, queue latency would make
+ * a chat-style interaction feel broken).
+ */
+export async function runAgentEdit(params: {
+  projectId: string;
+  userId: string;
+  prompt: string;
+  client?: AgentClient;
+}): Promise<AgentEditResult> {
+  const agentClient = params.client ?? createAgentClient();
+
+  const media = (await listMediaForProject(params.projectId)).filter((m) => m.status === "ready");
+  const analysisByMediaId = new Map<string, MediaAnalysisRow>();
+  for (const m of media) {
+    const analysis = await getMediaAnalysis(m.id);
+    if (analysis) analysisByMediaId.set(m.id, analysis);
+  }
+
+  const current = await getCurrentEDL(params.projectId);
+  let edl: EDL = current?.edl ?? emptyEDL();
+  let edlVersionId: string | null = current?.id ?? null;
+
+  const systemPrompt = buildSystemPrompt();
+  const userPromptText = buildUserPrompt({ prompt: params.prompt, media, analysisByMediaId, currentEDL: edl });
+
+  const messages: AgentMessage[] = [{ role: "user", content: [{ type: "text", text: userPromptText }] }];
+  const appliedOperations: AppliedOperation[] = [];
+  let finalSummary: string | null = null;
+
+  for (let turn = 0; turn < MAX_AGENT_TURNS; turn++) {
+    await debitAgentTurn(params.userId);
+
+    const result = await agentClient.planTurn(systemPrompt, messages);
+
+    if (result.toolCalls.length === 0) {
+      finalSummary = result.reasoningText;
+      break;
+    }
+
+    messages.push({
+      role: "assistant",
+      content: [
+        ...(result.reasoningText ? [{ type: "text", text: result.reasoningText }] : []),
+        ...result.toolCalls.map((tc) => ({ type: "tool_use", id: tc.id, name: tc.name, input: tc.input })),
+      ],
+    });
+
+    const toolResults: unknown[] = [];
+    for (const call of result.toolCalls) {
+      try {
+        const applied = await performOperation({
+          projectId: params.projectId,
+          actor: "agent",
+          rawOperation: toRawOperation(call.name, call.input),
+          reasoning: result.reasoningText ?? undefined,
+        });
+        edl = applied.edl;
+        edlVersionId = applied.edlVersionId;
+        appliedOperations.push({ tool: call.name, args: call.input, reasoning: result.reasoningText });
+        toolResults.push({ type: "tool_result", tool_use_id: call.id, content: "applied" });
+      } catch (err) {
+        // Rejected back to the model, never partially applied (ARCHITECTURE.md's EDL section) —
+        // the model sees exactly why and can retry with a corrected call next turn.
+        const message = err instanceof Error ? err.message : String(err);
+        toolResults.push({ type: "tool_result", tool_use_id: call.id, content: `rejected: ${message}`, is_error: true });
+      }
+    }
+    messages.push({ role: "user", content: toolResults });
+  }
+
+  return { edl, edlVersionId, operations: appliedOperations, summary: finalSummary };
+}
+
+async function debitAgentTurn(userId: string): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await debitCredits(client, userId, AGENT_TURN_COST_CREDITS, "agent_turn");
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}

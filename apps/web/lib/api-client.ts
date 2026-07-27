@@ -19,6 +19,13 @@ export type RenderJob = {
   download_url: string | null;
 };
 
+export type AgentEditResult = {
+  edl: { tracks: { id: string; kind: string; clips: unknown[] }[] };
+  edlVersionId: string | null;
+  operations: { tool: string; args: unknown; reasoning: string | null }[];
+  summary: string | null;
+};
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_URL}${path}`, {
     ...init,
@@ -59,6 +66,9 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ operation }),
     }),
+
+  runAgentEdit: (projectId: string, prompt: string) =>
+    request<AgentEditResult>(`/projects/${projectId}/edits`, { method: "POST", body: JSON.stringify({ prompt }) }),
 
   createRender: (projectId: string) =>
     request<RenderJob>(`/projects/${projectId}/renders`, { method: "POST", body: JSON.stringify({ export_settings: {} }) }),

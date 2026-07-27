@@ -7,15 +7,15 @@ should end with something demoable end-to-end, not a pile of half-finished piece
 
 | Phase | Name | Status |
 |---|---|---|
-| 0 | Smart Assist | 🚧 In Progress — upload → analyze → apply preset → render → download **verified working live** against real Postgres/Redis/MinIO (`docker compose up -d`), including a correctly-spec'd 1080×1920 output with burned-in captions; still needs multi-clip presets, a real timeline UI, and non-`pacing` preset categories |
-| 1 | Prompt-Driven Auto-Edit | ⬜ Not Started |
+| 0 | Smart Assist | ✅ Complete — upload → analyze → apply preset → render → download **verified working live** against real Postgres/Redis/MinIO, including a correctly-spec'd 1080×1920 output with burned-in captions. Deferred polish (not exit-criteria blockers): multi-clip presets, non-`pacing` preset categories — tracked as Phase 1/2 follow-ons below |
+| 1 | Prompt-Driven Auto-Edit | 🚧 In Progress |
 | 2 | Iterative Refinement + Full NLE Parity | ⬜ Not Started |
 | 3 | Reference-Video Replication | ⬜ Not Started (needs legal sign-off first — see DECISIONS.md ADR-002) |
 | 4 | Direct Publishing + Scale | ⬜ Not Started (Meta App Review to be submitted during Phase 2) |
 
 ---
 
-## Phase 0 — Smart Assist 🚧
+## Phase 0 — Smart Assist ✅
 
 **Goal:** validate the render pipeline and preset system without the hardest AI-agent work.
 Fastest path to something demoable (SRD §11).
@@ -63,11 +63,11 @@ Build tasks:
       creation, 402 on insufficient credits, never queues a job for a debit that didn't commit
 
 **Exit criteria:** a user can upload raw clips, pick a preset, and download a captioned,
-correctly-formatted Reels export — with zero free-text prompting.
+correctly-formatted Reels export — with zero free-text prompting. ✅ Met, 2026-07-24.
 
 ---
 
-## Phase 1 — Prompt-Driven Auto-Edit
+## Phase 1 — Prompt-Driven Auto-Edit 🚧
 
 **Goal:** the core "AI controls the editor" value prop, working end-to-end, before adding more
 input types (reference video, iterative refinement) on top of it.
@@ -76,22 +76,40 @@ Scope: full agent tool-calling loop building an EDL from a free-text prompt; man
 editor for review/adjustment.
 
 Build tasks:
-- [ ] Full tool set from SRD §7 implemented as validated EDL mutations: `add_clip_to_timeline`,
-      `trim_clip`, `add_transition`, `add_text_overlay`, `add_caption_track`,
-      `apply_color_grade`, `add_audio_track`, `sync_cuts_to_beat`, `set_pacing_curve`,
-      `add_keyframe`, `track_subject`, `apply_chroma_key`, `apply_speed_ramp`
-- [ ] Agent tool-calling loop (`services/agent/loop.ts`) — synchronous request/response per
-      ADR pattern (not queued)
-- [ ] Face/object detection + basic tracking in ML sidecar — FR-13, feeds `track_subject`
-- [ ] Audio beat/tempo detection — feeds `sync_cuts_to_beat`
-- [ ] `edl_operations` reasoning capture wired through every tool call — NFR-3, ADR-005
+- [x] Core tool set implemented as validated EDL mutations (already existed in
+      `packages/edl-schema`'s `Operation` union from Phase 0's schema work — see ADR-014):
+      `add_clip_to_timeline`, `trim_clip`, `remove_clip`, `add_transition`, `add_text_overlay`,
+      `apply_color_grade`, `apply_chroma_key`, `apply_ai_background_removal`,
+      `apply_speed_ramp`, `add_keyframe`, `track_subject`
+- [ ] Remaining SRD §7 tools not yet added as `Operation` variants: `add_caption_track` (agent
+      can already achieve captions via `add_text_overlay`, but a dedicated "auto-caption this
+      clip's transcript" tool would save the agent from manually building word-grouped clips),
+      `add_audio_track`, `sync_cuts_to_beat`, `set_pacing_curve` — the last two are blocked on
+      real beat detection below
+- [x] Agent tool-calling loop (`services/agent/loop.ts`) — synchronous request/response (the
+      user is watching, per ARCHITECTURE.md's reasoning), `POST /projects/:id/edits`. Tool
+      definitions generated directly from the EDL schema (ADR-014), not hand-maintained.
+      `AgentClient` interface with a real Anthropic implementation and a deterministic
+      `StubAgentClient` (`STUB_AGENT=true`) for dev/tests without a live API key
+- [ ] Face/object detection + basic tracking in ML sidecar — FR-13, feeds `track_subject`.
+      **Still stubbed** (`services/ml/pipelines/faces.py`) — the agent tool exists and validates
+      correctly, but there's no real detection data for it to act on yet
+- [ ] Audio beat/tempo detection — feeds `sync_cuts_to_beat`. **Still stubbed**
+      (`services/ml/pipelines/beats.py`)
+- [x] `edl_operations` reasoning capture wired through every agent tool call — NFR-3, ADR-005.
+      Verified in `services/agent/loop.test.ts`: each applied operation's `reasoning` column
+      matches the model's stated reasoning for that turn
 - [ ] Full multi-track timeline UI: drag-trim, ripple/roll trim, split, waveform display,
       multi-track layering — FR-7 (subset), consuming/producing the same tool calls as the agent
-      (ADR-010)
-- [ ] Undo/redo via `edl_versions` history — FR-10
-- [ ] `render_preview()` — fast, lower-res preview render distinct from `render_final()`
-- [ ] Latency budget check against NFR-1 (low single-digit minutes for a 30-60s Reel) —
-      instrument render worker timing from day one
+      (ADR-010). **Not started** — the web UI currently only has a prompt bar showing the
+      agent's operation trace as text, no visual timeline
+- [ ] Undo/redo via `edl_versions` history — FR-10. The data model already supports this
+      (every version is immutable, `current_edl_version_id` is just a pointer) but there's no
+      API route to repoint it yet
+- [ ] `render_preview()` — fast, lower-res preview render distinct from `render_final()`. Not
+      started; only one render path exists (Phase 0's)
+- [ ] Latency budget check against NFR-1 (low single-digit minutes for a 30-60s Reel) — not
+      instrumented yet
 
 **Exit criteria:** a user types "cut this into a 30s hype reel, upbeat pacing, my logo at the
 end," the agent builds a real, inspectable timeline, and the user can review/adjust it manually
