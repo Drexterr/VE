@@ -7,11 +7,9 @@ httpx==0.27.2
 pydantic==2.8.2
 
 # Real model pipelines, verified working against checked-in fixtures (tests/fixtures/,
-# tests/test_scenes.py, tests/test_asr.py):
+# tests/test_scenes.py, tests/test_asr.py, tests/test_faces.py, tests/test_beats.py):
 scenedetect==0.7.1
 opencv-python-headless
 faster-whisper
-
-# librosa (beat detection) and mediapipe/insightface (face detection) are NOT added yet —
-# those pipelines are Phase 1 scope per ROADMAP.md, not Phase 0. Add them when that phase
-# starts; see requirements-dev.txt for test-only dependencies.
+mediapipe==0.10.35
+librosa==0.11.0

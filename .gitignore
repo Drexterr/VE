@@ -13,3 +13,4 @@ venv/
 coverage/
 *.tsbuildinfo
 minio-data/
+services/ml/models/
