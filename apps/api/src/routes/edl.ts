@@ -2,6 +2,7 @@ import { Router } from "express";
 import { emptyEDL } from "@reels/edl-schema";
 import { asyncHandler } from "../middleware/async-handler.js";
 import { getCurrentEDL } from "../repositories/edl.js";
+import { getHistory, revertToVersion, VersionNotFoundError } from "../services/edl/history.js";
 import { InvalidOperationInputError, performOperation } from "../services/edl/mutate.js";
 
 export const edlRouter = Router();
@@ -31,6 +32,31 @@ edlRouter.patch(
       if (err instanceof InvalidOperationInputError) {
         return res.status(400).json({ error: "invalid operation", details: err.message });
       }
+      throw err;
+    }
+  }),
+);
+
+// FR-10: undo/redo. History lists every immutable version; revert just repoints
+// current_edl_version_id (ARCHITECTURE.md's "The EDL") — no new mutation is created.
+edlRouter.get(
+  "/:projectId/edl/history",
+  asyncHandler(async (req, res) => {
+    res.json(await getHistory(req.params.projectId));
+  }),
+);
+
+edlRouter.post(
+  "/:projectId/edl/revert",
+  asyncHandler(async (req, res) => {
+    const { edl_version_id } = req.body ?? {};
+    if (!edl_version_id) return res.status(400).json({ error: "edl_version_id is required" });
+
+    try {
+      const edl = await revertToVersion(req.params.projectId, edl_version_id);
+      res.json({ edl });
+    } catch (err) {
+      if (err instanceof VersionNotFoundError) return res.status(404).json({ error: err.message });
       throw err;
     }
   }),

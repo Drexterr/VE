@@ -6,6 +6,7 @@ import type { PoolClient } from "pg";
 // Pricing is a placeholder. SRD §12 open question 2 ("what's the acceptable cost-per-edit") is
 // unresolved — these constants exist so the enforcement mechanism is real before the numbers are.
 export const RENDER_COST_CREDITS = 10;
+export const PREVIEW_RENDER_COST_CREDITS = 2; // Phase 1 — cheaper, lower-res render_preview()
 export const AGENT_TURN_COST_CREDITS = 1; // Phase 1
 export const AI_CUTOUT_COST_CREDITS = 5; // Phase 2, ADR-009 — always separate from a render's base cost
 

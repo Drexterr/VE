@@ -85,11 +85,23 @@ export default function Home() {
     }
   }
 
-  async function handleRender() {
+  async function handleRender(preview: boolean) {
     if (!project) return;
     setError(null);
     try {
-      setRender(await api.createRender(project.id));
+      setRender(await api.createRender(project.id, preview));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  async function handleUndo() {
+    if (!project) return;
+    setError(null);
+    try {
+      const history = await api.getHistory(project.id);
+      if (history.length < 2) return; // nothing before the current version to go back to
+      await api.revert(project.id, history[history.length - 2].id);
     } catch (e) {
       setError(String(e));
     }
@@ -200,12 +212,26 @@ export default function Home() {
             </div>
 
             <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-              <button
-                className="rounded bg-black px-4 py-2 text-white disabled:opacity-40 dark:bg-white dark:text-black"
-                onClick={handleRender}
-              >
-                Render current EDL
-              </button>
+              <div className="flex gap-2">
+                <button
+                  className="rounded bg-black px-4 py-2 text-white disabled:opacity-40 dark:bg-white dark:text-black"
+                  onClick={() => handleRender(false)}
+                >
+                  Render final
+                </button>
+                <button
+                  className="rounded border border-zinc-300 px-4 py-2 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900"
+                  onClick={() => handleRender(true)}
+                >
+                  Preview (cheaper, lower-res)
+                </button>
+                <button
+                  className="rounded border border-zinc-300 px-4 py-2 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900"
+                  onClick={handleUndo}
+                >
+                  Undo
+                </button>
+              </div>
               {render && (
                 <p className="mt-2 text-sm">
                   Render {render.id}: <span className="font-mono">{render.status}</span>

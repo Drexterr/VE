@@ -70,10 +70,22 @@ export const api = {
   runAgentEdit: (projectId: string, prompt: string) =>
     request<AgentEditResult>(`/projects/${projectId}/edits`, { method: "POST", body: JSON.stringify({ prompt }) }),
 
-  createRender: (projectId: string) =>
-    request<RenderJob>(`/projects/${projectId}/renders`, { method: "POST", body: JSON.stringify({ export_settings: {} }) }),
+  createRender: (projectId: string, preview = false) =>
+    request<RenderJob>(`/projects/${projectId}/renders`, {
+      method: "POST",
+      body: JSON.stringify({ export_settings: preview ? { preview: true } : {} }),
+    }),
 
   getRender: (renderId: string) => request<RenderJob>(`/renders/${renderId}`),
+
+  getHistory: (projectId: string) =>
+    request<{ id: string; created_by: string; created_at: string }[]>(`/projects/${projectId}/edl/history`),
+
+  revert: (projectId: string, edlVersionId: string) =>
+    request<{ edl: unknown }>(`/projects/${projectId}/edl/revert`, {
+      method: "POST",
+      body: JSON.stringify({ edl_version_id: edlVersionId }),
+    }),
 
   async uploadFile(uploadUrl: string, file: File): Promise<void> {
     const res = await fetch(uploadUrl, { method: "PUT", body: file });

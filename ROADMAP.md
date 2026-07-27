@@ -111,13 +111,17 @@ Build tasks:
       multi-track layering — FR-7 (subset), consuming/producing the same tool calls as the agent
       (ADR-010). **Not started** — the web UI currently only has a prompt bar showing the
       agent's operation trace as text, no visual timeline
-- [ ] Undo/redo via `edl_versions` history — FR-10. The data model already supports this
-      (every version is immutable, `current_edl_version_id` is just a pointer) but there's no
-      API route to repoint it yet
-- [ ] `render_preview()` — fast, lower-res preview render distinct from `render_final()`. Not
-      started; only one render path exists (Phase 0's)
-- [ ] Latency budget check against NFR-1 (low single-digit minutes for a 30-60s Reel) — not
-      instrumented yet
+- [x] Undo/redo via `edl_versions` history — FR-10. `GET /projects/:id/edl/history` +
+      `POST /projects/:id/edl/revert` (`services/edl/history.ts`) — revert is purely a
+      `current_edl_version_id` repoint, logged to `edl_operations` as a `revert` row for the
+      same transparency reason every other change is (ADR-005), no new version created
+- [x] `render_preview()` vs `render_final()` — `export_settings.preview: true` on
+      `POST /projects/:id/renders` selects a quarter-resolution/`ultrafast`-preset encode
+      (`services/render/compile.ts`'s `RenderQuality`), at a cheaper credit cost
+      (`PREVIEW_RENDER_COST_CREDITS = 2` vs `RENDER_COST_CREDITS = 10`)
+- [x] Latency budget check against NFR-1 (low single-digit minutes for a 30-60s Reel) —
+      `render-worker.ts` logs elapsed render time and flags anything over a 5-minute first-cut
+      budget; `GET /renders/:id` exposes `duration_ms` once a job reaches a terminal status
 
 **Exit criteria:** a user types "cut this into a 30s hype reel, upbeat pacing, my logo at the
 end," the agent builds a real, inspectable timeline, and the user can review/adjust it manually

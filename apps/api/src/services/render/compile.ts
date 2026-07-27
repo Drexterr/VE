@@ -24,6 +24,17 @@ function escapeFilterPath(path: string): string {
   return path.replace(/\\/g, "/").replace(/:/g, "\\:");
 }
 
+export type RenderQuality = "final" | "preview";
+
+const QUALITY_SETTINGS: Record<RenderQuality, { width: number; height: number; preset: string; crf: string }> = {
+  // render_final(): full Reels spec (FR-9), quality-optimized encode.
+  final: { width: 1080, height: 1920, preset: "medium", crf: "23" },
+  // render_preview(): quarter-resolution + fastest x264 preset — trades quality for turnaround
+  // so a user iterating on a prompt isn't waiting through a full-quality encode every time
+  // (NFR-1's latency budget is about the *final* export; a preview should be faster than that).
+  preview: { width: 540, height: 960, preset: "ultrafast", crf: "30" },
+};
+
 /**
  * EDL -> ffmpeg CLI args. Phase 0 scope only (ROADMAP.md): sequential concatenation of a single
  * video track's clips (in array order, ignoring overlaps on start_time_sec — that needs real
@@ -37,7 +48,9 @@ export function compileEDL(
   mediaPathByClipMediaId: Map<string, string>,
   outputPath: string,
   tmpDir: string,
+  quality: RenderQuality = "final",
 ): CompiledRender {
+  const { width, height, preset, crf } = QUALITY_SETTINGS[quality];
   const videoTrack = edl.tracks.find((t: Track) => t.kind === "video");
   const captionTrack = edl.tracks.find((t: Track) => t.kind === "caption");
 
@@ -59,13 +72,19 @@ export function compileEDL(
     const vLabel = `v${i}`;
     const aLabel = `a${i}`;
     filters.push(
-      `[${i}:v]trim=start=${clip.in_point_sec}:end=${clip.out_point_sec},setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920[${vLabel}]`,
+      `[${i}:v]trim=start=${clip.in_point_sec}:end=${clip.out_point_sec},setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height}[${vLabel}]`,
     );
     filters.push(`[${i}:a]atrim=start=${clip.in_point_sec}:end=${clip.out_point_sec},asetpts=PTS-STARTPTS[${aLabel}]`);
     trimLabels.push(`[${vLabel}][${aLabel}]`);
   });
 
   filters.push(`${trimLabels.join("")}concat=n=${videoTrack.clips.length}:v=1:a=1[concatv][concata]`);
+
+  // Scale caption size/position proportionally so a preview (half-resolution) doesn't render
+  // captions twice as large relative to the frame as a final export would.
+  const scale = width / QUALITY_SETTINGS.final.width;
+  const fontsize = Math.round(48 * scale);
+  const bottomMargin = Math.round(200 * scale);
 
   let finalVideoLabel = "concatv";
   if (captionTrack) {
@@ -74,7 +93,7 @@ export function compileEDL(
       writeFileSync(captionFilePath, clip.text?.text ?? "", "utf-8");
       const nextLabel = `cap${i}`;
       filters.push(
-        `[${finalVideoLabel}]drawtext=textfile='${escapeFilterPath(captionFilePath)}':enable='between(t,${clip.start_time_sec},${clip.start_time_sec + (clip.out_point_sec - clip.in_point_sec)})':x=(w-text_w)/2:y=h-200:fontsize=48:fontcolor=white[${nextLabel}]`,
+        `[${finalVideoLabel}]drawtext=textfile='${escapeFilterPath(captionFilePath)}':enable='between(t,${clip.start_time_sec},${clip.start_time_sec + (clip.out_point_sec - clip.in_point_sec)})':x=(w-text_w)/2:y=h-${bottomMargin}:fontsize=${fontsize}:fontcolor=white[${nextLabel}]`,
       );
       finalVideoLabel = nextLabel;
     });
@@ -88,6 +107,10 @@ export function compileEDL(
     `[${finalVideoLabel}]`,
     "-map",
     "[concata]",
+    "-preset",
+    preset,
+    "-crf",
+    crf,
     "-c:v",
     "libx264",
     "-c:a",

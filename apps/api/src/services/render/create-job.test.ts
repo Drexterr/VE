@@ -65,6 +65,16 @@ describe("createRenderJobWithCredits", () => {
     expect(jobs.rows).toHaveLength(0);
   });
 
+  it("debits the cheaper PREVIEW_RENDER_COST_CREDITS when export_settings.preview is true", async () => {
+    const userId = await seedUser(100);
+    const projectId = await seedProjectWithEDL(userId);
+
+    await createRenderJobWithCredits({ projectId, userId, exportSettings: { preview: true } });
+
+    const { rows } = await pool.query("SELECT credits_balance FROM users WHERE id = $1", [userId]);
+    expect(rows[0].credits_balance).toBe(98); // PREVIEW_RENDER_COST_CREDITS = 2, not 10
+  });
+
   it("rejects with NoEDLError when the project has no EDL yet", async () => {
     const userId = await seedUser(100);
     const { rows } = await pool.query("INSERT INTO projects (user_id, name) VALUES ($1, 'no-edl') RETURNING id", [userId]);

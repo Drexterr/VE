@@ -8,11 +8,13 @@ export type RenderJobRow = {
   export_settings: unknown;
   output_key: string | null;
   error_msg: string | null;
+  created_at: string;
+  updated_at: string;
 };
 
 export async function getRenderJob(id: string): Promise<RenderJobRow | null> {
   const { rows } = await pool.query<RenderJobRow>(
-    "SELECT id, project_id, edl_version_id, status, export_settings, output_key, error_msg FROM render_jobs WHERE id = $1",
+    "SELECT id, project_id, edl_version_id, status, export_settings, output_key, error_msg, created_at, updated_at FROM render_jobs WHERE id = $1",
     [id],
   );
   return rows[0] ?? null;

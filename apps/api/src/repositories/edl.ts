@@ -15,6 +15,28 @@ export async function getCurrentEDL(projectId: string): Promise<EDLVersionRow | 
   return rows[0] ?? null;
 }
 
+export type EDLVersionSummary = { id: string; created_by: "agent" | "user"; created_at: string };
+
+// FR-10 (undo/redo): every version is already immutable and append-only (ADR-001/005) — history
+// is just listing them, and reverting is just repointing current_edl_version_id, per
+// ARCHITECTURE.md's "The EDL" section.
+export async function listEDLVersions(projectId: string): Promise<EDLVersionSummary[]> {
+  const { rows } = await pool.query<EDLVersionSummary>(
+    "SELECT id, created_by, created_at FROM edl_versions WHERE project_id = $1 ORDER BY created_at",
+    [projectId],
+  );
+  return rows;
+}
+
+/** Scoped to a project so one project's version id can't be used to peek/revert into another's. */
+export async function getEDLVersionForProject(projectId: string, versionId: string): Promise<EDLVersionRow | null> {
+  const { rows } = await pool.query<EDLVersionRow>(
+    "SELECT id, project_id, edl, created_by FROM edl_versions WHERE id = $1 AND project_id = $2",
+    [versionId, projectId],
+  );
+  return rows[0] ?? null;
+}
+
 /**
  * Commits a new EDL version + its operation log entry, and repoints the project's current
  * version pointer — all in one transaction. See DECISIONS.md ADR-001/ADR-005: a rejected/invalid

@@ -16,10 +16,15 @@ import { downloadToFile, uploadFile } from "../services/storage.js";
 const connection = new IORedis(config.redisUrl, { maxRetriesPerRequest: null });
 connection.on("error", (err) => console.error("[redis:render-worker]", err.message));
 
+// NFR-1: "low single-digit minutes" for a 30-60s Reel. 5 minutes is a deliberately generous
+// first cut of that budget — tighten once real footage/render volume gives a better number.
+const NFR1_LATENCY_BUDGET_MS = 5 * 60 * 1000;
+
 const worker = new Worker(
   "render",
   async (job) => {
     const { render_job_id } = job.data as { render_job_id: string };
+    const startedAt = Date.now();
     const renderJob = await getRenderJob(render_job_id);
     if (!renderJob) throw new Error(`render job not found: ${render_job_id}`);
 
@@ -45,14 +50,27 @@ const worker = new Worker(
         mediaPathByClipMediaId.set(clip.media_id, localPath);
       }
 
+      const isPreview =
+        typeof renderJob.export_settings === "object" &&
+        renderJob.export_settings !== null &&
+        (renderJob.export_settings as { preview?: boolean }).preview === true;
+
       const outputPath = join(tmpDir, "output.mp4");
-      const compiled = compileEDL(edl, mediaPathByClipMediaId, outputPath, tmpDir);
+      const compiled = compileEDL(edl, mediaPathByClipMediaId, outputPath, tmpDir, isPreview ? "preview" : "final");
       await runFFmpeg(compiled);
 
       const outputKey = `renders/${render_job_id}.mp4`;
       await uploadFile(outputKey, outputPath);
 
       await markRenderJob(render_job_id, { status: "completed", output_key: outputKey });
+
+      const elapsedMs = Date.now() - startedAt;
+      const withinBudget = elapsedMs <= NFR1_LATENCY_BUDGET_MS;
+      console.log(
+        `[render-worker] ${render_job_id} completed in ${elapsedMs}ms (${isPreview ? "preview" : "final"})${
+          withinBudget ? "" : " — EXCEEDED NFR-1 budget"
+        }`,
+      );
     } catch (err) {
       await markRenderJob(render_job_id, { status: "failed", error_msg: err instanceof Error ? err.message : String(err) });
       throw err;

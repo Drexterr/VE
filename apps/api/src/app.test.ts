@@ -93,4 +93,19 @@ describe("route wiring — every documented endpoint actually matches its intend
     // STUB_AGENT is configured in this environment) is fine — the point is the route matched.
     expect(isExpressDefault404(res)).toBe(false);
   });
+
+  it("GET /projects/:projectId/edl/history", async () => {
+    const { projectId } = await seedUserAndProject();
+    const res = await request(app).get(`/projects/${projectId}/edl/history`);
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body)).toBe(true);
+  });
+
+  it("POST /projects/:projectId/edl/revert", async () => {
+    const { projectId } = await seedUserAndProject();
+    const res = await request(app).post(`/projects/${projectId}/edl/revert`).send({ edl_version_id: randomUUID() });
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(404); // our own JSON 404 (VersionNotFoundError), unknown version id
+  });
 });

@@ -35,6 +35,12 @@ rendersRouter.get(
     if (!job) return res.status(404).json({ error: "not found" });
 
     const download_url = job.status === "completed" && job.output_key ? await presignDownload(job.output_key) : null;
-    res.json({ ...job, download_url });
+    // NFR-1 observability: total wall-clock time from job creation to terminal status, so
+    // latency against the "low single-digit minutes" budget is visible without grepping logs.
+    const duration_ms =
+      job.status === "completed" || job.status === "failed"
+        ? new Date(job.updated_at).getTime() - new Date(job.created_at).getTime()
+        : null;
+    res.json({ ...job, download_url, duration_ms });
   }),
 );
