@@ -6,6 +6,7 @@ import { getMediaAnalysis, type MediaAnalysisRow } from "../../repositories/medi
 import { performOperation } from "../edl/mutate.js";
 import { AGENT_TURN_COST_CREDITS, debitCredits, InsufficientCreditsError } from "../credits.js";
 import { createAgentClient, type AgentClient, type AgentMessage } from "./client.js";
+import { expandCompoundTool, isCompoundTool } from "./compound-tools.js";
 import { buildSystemPrompt, buildUserPrompt } from "./prompts.js";
 import { toRawOperation } from "./tools.js";
 
@@ -81,16 +82,29 @@ export async function runAgentEdit(params: {
     const toolResults: unknown[] = [];
     for (const call of result.toolCalls) {
       try {
-        const applied = await performOperation({
-          projectId: params.projectId,
-          actor: "agent",
-          rawOperation: toRawOperation(call.name, call.input),
-          reasoning: result.reasoningText ?? undefined,
-        });
-        edl = applied.edl;
-        edlVersionId = applied.edlVersionId;
-        appliedOperations.push({ tool: call.name, args: call.input, reasoning: result.reasoningText });
-        toolResults.push({ type: "tool_result", tool_use_id: call.id, content: "applied" });
+        if (isCompoundTool(call.name)) {
+          // A compound tool (ADR-014's addendum: add_caption_track, sync_cuts_to_beat) expands
+          // into N primitive operations, each already committed through performOperation by the
+          // time expandCompoundTool returns — same validated path, same per-operation logging.
+          const expanded = await expandCompoundTool(params.projectId, call.name, call.input, result.reasoningText ?? undefined);
+          for (const applied of expanded) {
+            edl = applied.edl;
+            edlVersionId = applied.edlVersionId;
+          }
+          appliedOperations.push({ tool: call.name, args: call.input, reasoning: result.reasoningText });
+          toolResults.push({ type: "tool_result", tool_use_id: call.id, content: `applied (${expanded.length} clip(s))` });
+        } else {
+          const applied = await performOperation({
+            projectId: params.projectId,
+            actor: "agent",
+            rawOperation: toRawOperation(call.name, call.input),
+            reasoning: result.reasoningText ?? undefined,
+          });
+          edl = applied.edl;
+          edlVersionId = applied.edlVersionId;
+          appliedOperations.push({ tool: call.name, args: call.input, reasoning: result.reasoningText });
+          toolResults.push({ type: "tool_result", tool_use_id: call.id, content: "applied" });
+        }
       } catch (err) {
         // Rejected back to the model, never partially applied (ARCHITECTURE.md's EDL section) —
         // the model sees exactly why and can retry with a corrected call next turn.

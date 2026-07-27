@@ -81,21 +81,29 @@ Build tasks:
       `add_clip_to_timeline`, `trim_clip`, `remove_clip`, `add_transition`, `add_text_overlay`,
       `apply_color_grade`, `apply_chroma_key`, `apply_ai_background_removal`,
       `apply_speed_ramp`, `add_keyframe`, `track_subject`
-- [ ] Remaining SRD §7 tools not yet added as `Operation` variants: `add_caption_track` (agent
-      can already achieve captions via `add_text_overlay`, but a dedicated "auto-caption this
-      clip's transcript" tool would save the agent from manually building word-grouped clips),
-      `add_audio_track`, `sync_cuts_to_beat`, `set_pacing_curve` — the last two are blocked on
-      real beat detection below
+- [x] `add_audio_track` and `move_clip` added as pure `Operation` variants (ADR-014's
+      generation picks them up automatically) — `Clip` gained an optional `volume_envelope`
+      for `add_audio_track`'s ducking use case
+- [x] `add_caption_track` and `sync_cuts_to_beat` added as **compound tools**
+      (`services/agent/compound-tools.ts`) — new addendum to ADR-014: these need DB-backed
+      analysis data (a transcript, a beat grid) that `applyOperation` deliberately can't touch
+      (it's pure, per ADR-001), so they're hand-defined and expand into a sequence of ordinary
+      primitive operations (each still going through `performOperation`/ADR-010) rather than
+      being `Operation` variants themselves
+- [ ] `set_pacing_curve` — **deliberately not implemented**. SRD §7 names it but doesn't specify
+      mechanical semantics (what does "fast cuts in the first N seconds" mean as a mutation?),
+      and inventing a definition not grounded in the SRD or an existing pattern felt like
+      building a half-answer just to check a box. Revisit once there's a concrete spec.
 - [x] Agent tool-calling loop (`services/agent/loop.ts`) — synchronous request/response (the
       user is watching, per ARCHITECTURE.md's reasoning), `POST /projects/:id/edits`. Tool
       definitions generated directly from the EDL schema (ADR-014), not hand-maintained.
       `AgentClient` interface with a real Anthropic implementation and a deterministic
       `StubAgentClient` (`STUB_AGENT=true`) for dev/tests without a live API key
-- [ ] Face/object detection + basic tracking in ML sidecar — FR-13, feeds `track_subject`.
-      **Still stubbed** (`services/ml/pipelines/faces.py`) — the agent tool exists and validates
-      correctly, but there's no real detection data for it to act on yet
-- [ ] Audio beat/tempo detection — feeds `sync_cuts_to_beat`. **Still stubbed**
-      (`services/ml/pipelines/beats.py`)
+- [x] Face/object detection + basic tracking in ML sidecar — FR-13, feeds `track_subject`.
+      Real implementation: mediapipe BlazeFace + greedy IOU tracker
+      (`services/ml/pipelines/faces.py`), verified against a checked-in fixture
+- [x] Audio beat/tempo detection — feeds `sync_cuts_to_beat`. Real implementation: librosa
+      (`services/ml/pipelines/beats.py`), verified against a synthetic known-tempo fixture
 - [x] `edl_operations` reasoning capture wired through every agent tool call — NFR-3, ADR-005.
       Verified in `services/agent/loop.test.ts`: each applied operation's `reasoning` column
       matches the model's stated reasoning for that turn

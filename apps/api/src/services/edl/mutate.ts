@@ -3,6 +3,8 @@ import { commitEDLVersion, getCurrentEDL } from "../../repositories/edl.js";
 
 export class InvalidOperationInputError extends Error {}
 
+export type PerformOperationResult = { edl: EDL; edlVersionId: string };
+
 /**
  * The one legitimate way to change a project's timeline (DECISIONS.md ADR-010) — used by both
  * the manual-edit route and, from Phase 1 on, the agent tool-calling loop. Validates the raw
@@ -14,7 +16,7 @@ export async function performOperation(params: {
   actor: "agent" | "user";
   rawOperation: unknown;
   reasoning?: string;
-}): Promise<{ edl: EDL; edlVersionId: string }> {
+}): Promise<PerformOperationResult> {
   const parsed = OperationSchema.safeParse(params.rawOperation);
   if (!parsed.success) {
     throw new InvalidOperationInputError(parsed.error.message);

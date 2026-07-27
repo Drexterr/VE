@@ -63,6 +63,14 @@ export const TransitionSchema = z.object({
 });
 export type Transition = z.infer<typeof TransitionSchema>;
 
+// SRD §7's add_audio_track(audio_id, start_time, volume_envelope) — points define volume over
+// time; the render compiler interpolates between them (same interpolation contract as Keyframe).
+export const VolumeEnvelopePointSchema = z.object({
+  time_sec: z.number().nonnegative(),
+  volume: z.number().min(0).max(1),
+});
+export type VolumeEnvelopePoint = z.infer<typeof VolumeEnvelopePointSchema>;
+
 export const ClipSchema = z.object({
   id: z.string(),
   media_id: z.string().nullable(),
@@ -76,6 +84,7 @@ export const ClipSchema = z.object({
   chroma_key: ChromaKeySettingsSchema.optional(),
   ai_cutout: AICutoutSettingsSchema.optional(),
   text: TextOverlaySettingsSchema.optional(),
+  volume_envelope: z.array(VolumeEnvelopePointSchema).optional(),
 }).refine((c) => c.out_point_sec > c.in_point_sec, {
   message: "out_point_sec must be greater than in_point_sec",
 });
@@ -110,8 +119,10 @@ export const OperationSchema = z.discriminatedUnion("tool", [
   z.object({ tool: z.literal("add_clip_to_timeline"), track_id: z.string(), clip: ClipSchema }),
   z.object({ tool: z.literal("trim_clip"), clip_id: z.string(), new_in: z.number(), new_out: z.number() }),
   z.object({ tool: z.literal("remove_clip"), clip_id: z.string() }),
+  z.object({ tool: z.literal("move_clip"), clip_id: z.string(), new_start_time_sec: z.number().nonnegative() }),
   z.object({ tool: z.literal("add_transition"), clip_id: z.string(), edge: z.enum(["in", "out"]), transition: TransitionSchema }),
   z.object({ tool: z.literal("add_text_overlay"), track_id: z.string(), clip: ClipSchema }),
+  z.object({ tool: z.literal("add_audio_track"), track_id: z.string(), clip: ClipSchema }),
   z.object({ tool: z.literal("apply_color_grade"), clip_id: z.string().nullable(), preset_id: z.string() }),
   z.object({ tool: z.literal("apply_chroma_key"), clip_id: z.string(), settings: ChromaKeySettingsSchema }),
   z.object({ tool: z.literal("apply_ai_background_removal"), clip_id: z.string(), settings: AICutoutSettingsSchema }),
@@ -168,6 +179,17 @@ export function applyOperation(edl: EDL, op: Operation): EDL {
       for (const track of next.tracks) {
         track.clips = track.clips.filter((c) => c.id !== op.clip_id);
       }
+      break;
+    }
+    case "move_clip": {
+      const { clip } = findClip(next, op.clip_id);
+      clip.start_time_sec = op.new_start_time_sec;
+      break;
+    }
+    case "add_audio_track": {
+      const track = next.tracks.find((t) => t.id === op.track_id);
+      if (!track) throw new InvalidOperationError(`track not found: ${op.track_id}`);
+      track.clips.push(op.clip);
       break;
     }
     case "add_transition": {

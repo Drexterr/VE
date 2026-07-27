@@ -16,8 +16,10 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   add_clip_to_timeline: "Add a new clip from a source media file to a track at a given timeline position.",
   trim_clip: "Change an existing clip's in/out points (trim from either end).",
   remove_clip: "Remove a clip from the timeline entirely.",
+  move_clip: "Reposition an existing clip to a new start time on its track, without changing its trim (in/out) points.",
   add_transition: "Add a transition (e.g. crossfade, cut, wipe) to a clip's in or out edge.",
   add_text_overlay: "Add a text/title overlay clip to a text or caption track.",
+  add_audio_track: "Add a music/audio clip to an audio track, with an optional volume envelope (e.g. for ducking under dialogue).",
   apply_color_grade: "Apply a named color grade preset to a clip, or to the whole project if clip_id is null.",
   apply_chroma_key: "Apply traditional green/blue-screen keying to a clip, with tolerance and edge feathering.",
   apply_ai_background_removal:

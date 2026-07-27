@@ -90,4 +90,32 @@ describe("applyOperation", () => {
     edl = applyOperation(edl, { tool: "add_keyframe", clip_id: "clip-1", keyframe: { property: "scale", time_sec: 1, value: 1.5, easing: "ease_out" } });
     expect(edl.tracks[0].clips[0].keyframes).toHaveLength(2);
   });
+
+  it("move_clip updates start_time_sec without touching in/out trim points", () => {
+    let edl = edlWithTrack();
+    edl = applyOperation(edl, { tool: "add_clip_to_timeline", track_id: "track-1", clip: baseClip });
+    edl = applyOperation(edl, { tool: "move_clip", clip_id: "clip-1", new_start_time_sec: 7.5 });
+    const clip = edl.tracks[0].clips[0];
+    expect(clip.start_time_sec).toBe(7.5);
+    expect(clip.in_point_sec).toBe(baseClip.in_point_sec);
+    expect(clip.out_point_sec).toBe(baseClip.out_point_sec);
+  });
+
+  it("add_audio_track pushes a clip carrying a volume_envelope onto the target track", () => {
+    const edl = emptyEDL();
+    edl.tracks.push({ id: "audio-1", kind: "audio", clips: [] });
+    const next = applyOperation(edl, {
+      tool: "add_audio_track",
+      track_id: "audio-1",
+      clip: {
+        ...baseClip,
+        id: "audio-clip-1",
+        volume_envelope: [
+          { time_sec: 0, volume: 1 },
+          { time_sec: 5, volume: 0 },
+        ],
+      },
+    });
+    expect(next.tracks[0].clips[0].volume_envelope).toHaveLength(2);
+  });
 });

@@ -38,12 +38,20 @@ export function buildUserPrompt(params: {
     const analysis = params.analysisByMediaId.get(m.id);
     const transcript = (analysis?.transcript as Array<{ word: string }> | null) ?? [];
     const scenes = (analysis?.scenes as Array<{ start_sec: number; end_sec: number }> | null) ?? [];
+    const beats = analysis?.beats as { tempo_bpm: number; beat_times_sec: number[] } | null;
+    const faces = (analysis?.faces as Array<{ track_id: string }> | null) ?? [];
     const transcriptText = transcript.map((w) => w.word).join(" ");
     return [
       `media_id: ${m.id}`,
       `duration_sec: ${m.duration_sec ?? "unknown"}`,
       `scenes: ${JSON.stringify(scenes)}`,
       `transcript: ${transcriptText || "(no speech detected)"}`,
+      beats
+        ? `beat grid: ~${Math.round(beats.tempo_bpm)} BPM, ${beats.beat_times_sec.length} beats detected — sync_cuts_to_beat can use this media_id`
+        : "beat grid: none detected (or no audio) — sync_cuts_to_beat is not usable for this media",
+      faces.length > 0
+        ? `detected face tracks: ${faces.map((f) => f.track_id).join(", ")} — track_subject can lock a clip's zoom to one of these`
+        : "detected face tracks: none",
     ].join("\n");
   });
 

@@ -1,6 +1,9 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { config } from "../../config/index.js";
+import { COMPOUND_AGENT_TOOLS } from "./compound-tools.js";
 import { AGENT_TOOLS } from "./tools.js";
+
+const ALL_TOOLS = [...AGENT_TOOLS, ...COMPOUND_AGENT_TOOLS];
 
 export type AgentToolCall = { id: string; name: string; input: unknown };
 
@@ -36,7 +39,7 @@ export class AnthropicAgentClient implements AgentClient {
       system: systemPrompt,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       messages: messages as any,
-      tools: AGENT_TOOLS as Anthropic.Tool[],
+      tools: ALL_TOOLS as Anthropic.Tool[],
     });
 
     const toolCalls: AgentToolCall[] = [];
