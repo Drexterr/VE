@@ -176,6 +176,41 @@ describe("runAgentEdit", () => {
     expect(followUp.seenPrompts[0]).toContain("add_text_overlay");
   });
 
+  it("surfaces a ready reference profile's structural pattern in the prompt (Phase 3)", async () => {
+    const userId = await seedUser(100);
+    const project = await createProjectWithDefaultTimeline(userId, "agent-test-reference");
+
+    const { rows } = await pool.query(
+      `INSERT INTO reference_profiles (project_id, source_url, platform, status, structural_profile)
+       VALUES ($1, 'https://instagram.com/reel/x', 'stub', 'ready', $2)
+       RETURNING id`,
+      [project.id, JSON.stringify({ duration_sec: 4, cut_timing_offsets_sec: [2.0], pacing_curve: [], transitions: [], beat_grid: null, text_overlay_timing_pattern: null })],
+    );
+    const referenceProfileId = rows[0].id;
+
+    const client = new RecordingAgentClient([{ toolCalls: [], reasoningText: "no change needed", stopReason: "end_turn" }]);
+    await runAgentEdit({ projectId: project.id, userId, prompt: "match this reference's pacing", client, referenceProfileId });
+
+    expect(client.seenPrompts[0]).toContain("Reference structural profile");
+    expect(client.seenPrompts[0]).toContain("cut_timing_offsets_sec");
+  });
+
+  it("ignores a reference profile that isn't ready yet (still analyzing)", async () => {
+    const userId = await seedUser(100);
+    const project = await createProjectWithDefaultTimeline(userId, "agent-test-reference-pending");
+
+    const { rows } = await pool.query(
+      `INSERT INTO reference_profiles (project_id, source_url, status) VALUES ($1, 'https://instagram.com/reel/y', 'pending') RETURNING id`,
+      [project.id],
+    );
+    const referenceProfileId = rows[0].id;
+
+    const client = new RecordingAgentClient([{ toolCalls: [], reasoningText: "done", stopReason: "end_turn" }]);
+    await runAgentEdit({ projectId: project.id, userId, prompt: "match this reference", client, referenceProfileId });
+
+    expect(client.seenPrompts[0]).not.toContain("Reference structural profile");
+  });
+
   it("checks and debits credit before calling the model, rejecting before any tool call on insufficient balance", async () => {
     const userId = await seedUser(0);
     const project = await createProjectWithDefaultTimeline(userId, "agent-test-no-credits");

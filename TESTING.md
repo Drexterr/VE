@@ -175,6 +175,14 @@ a native/system Postgres install commonly already owns 5432 on a dev machine, an
 mode is easy to misdiagnose (you get "password authentication failed," which looks like a
 credentials bug, not a "you're talking to the wrong Postgres entirely" bug).
 
+**ML sidecar dependency (Phase 3)**: `apps/api/src/services/reference/analyze.test.ts`'s
+happy-path case is the first TS test that needs `services/ml` actually running (`python main.py`,
+default `http://localhost:8000`) plus a local HTTP server serving `services/ml/tests/fixtures/`
+(e.g. `python -m http.server 8899` from that directory) — it exercises a real
+resolve-then-analyze-then-discard round trip end-to-end (Priority 6's severity bar means this one
+specifically should not be faked with a mocked HTTP call). If the sidecar isn't running, this one
+test fails with a connection error; every other suite is unaffected.
+
 ```ts
 async function setupTestDB(): Promise<Pool> {
   // start Postgres container, run migrations, return pool

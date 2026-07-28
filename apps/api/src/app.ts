@@ -7,6 +7,7 @@ import { edlRouter } from "./routes/edl.js";
 import { mediaRouter } from "./routes/media.js";
 import { presetsRouter } from "./routes/presets.js";
 import { projectsRouter } from "./routes/projects.js";
+import { referenceRouter } from "./routes/reference.js";
 import { rendersRouter } from "./routes/renders.js";
 
 export function createApp() {
@@ -23,6 +24,7 @@ export function createApp() {
   app.use("/projects", agentRouter); // mounts POST /projects/:projectId/edits
   app.use("/projects", aiCutoutRouter); // mounts POST/GET /projects/:projectId/clips/:clipId/ai-cutout
   app.use("/internal/cutouts", cutoutCallbackRouter); // ML sidecar callback
+  app.use("/projects", referenceRouter); // mounts POST/GET /projects/:projectId/reference-profiles
   app.use("/", rendersRouter); // mounts POST /projects/:projectId/renders + GET /renders/:id
   app.use("/presets", presetsRouter);
 

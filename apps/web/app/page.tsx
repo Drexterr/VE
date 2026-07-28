@@ -3,7 +3,7 @@
 import type { EDL, Operation } from "@reels/edl-schema";
 import { useEffect, useState } from "react";
 import { Timeline } from "@/components/timeline/Timeline";
-import { api, type AgentEditResult, type Media, type Preset, type Project, type RenderJob } from "@/lib/api-client";
+import { api, type AgentEditResult, type Media, type Preset, type Project, type ReferenceProfile, type RenderJob } from "@/lib/api-client";
 
 // Phase 0 (ROADMAP.md): upload clips, apply a preset, watch ingest status, kick off a render.
 // Phase 1 adds the prompt bar (agent tool-calling loop) and the Timeline component below —
@@ -21,6 +21,10 @@ export default function Home() {
   const [prompt, setPrompt] = useState("");
   const [agentBusy, setAgentBusy] = useState(false);
   const [agentResult, setAgentResult] = useState<AgentEditResult | null>(null);
+  const [referenceUrl, setReferenceUrl] = useState("");
+  const [referenceBusy, setReferenceBusy] = useState(false);
+  const [referenceProfiles, setReferenceProfiles] = useState<ReferenceProfile[]>([]);
+  const [selectedReferenceProfileId, setSelectedReferenceProfileId] = useState<string | null>(null);
 
   useEffect(() => {
     setUserId(localStorage.getItem("dev_user_id") ?? "");
@@ -30,6 +34,7 @@ export default function Home() {
   useEffect(() => {
     if (!project) return;
     api.getEDL(project.id).then(setEdl).catch(() => {});
+    api.listReferenceProfiles(project.id).then(setReferenceProfiles).catch(() => {});
     const interval = setInterval(() => {
       api.listMedia(project.id).then(setMedia).catch(() => {});
     }, 2000);
@@ -83,7 +88,7 @@ export default function Home() {
     setError(null);
     setAgentBusy(true);
     try {
-      const result = await api.runAgentEdit(project.id, prompt);
+      const result = await api.runAgentEdit(project.id, prompt, selectedReferenceProfileId ?? undefined);
       setAgentResult(result);
       setEdl(result.edl);
       setPrompt("");
@@ -91,6 +96,26 @@ export default function Home() {
       setError(String(e));
     } finally {
       setAgentBusy(false);
+    }
+  }
+
+  // Phase 3 (ADR-002): pastes a reference link, analyzes it into a structural profile (never the
+  // reference's actual content — see DECISIONS.md), and offers it as optional context for the
+  // next agent request. Most real URLs are expected to fail closed (no official metadata route);
+  // that's documented, correct behavior, not a bug.
+  async function handleAnalyzeReference() {
+    if (!project || !referenceUrl.trim()) return;
+    setError(null);
+    setReferenceBusy(true);
+    try {
+      const profile = await api.analyzeReference(project.id, referenceUrl.trim());
+      setReferenceProfiles((prev) => [profile, ...prev]);
+      if (profile.status === "ready") setSelectedReferenceProfileId(profile.id);
+      setReferenceUrl("");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setReferenceBusy(false);
     }
   }
 
@@ -214,6 +239,63 @@ export default function Home() {
                     </p>
                   ))}
                 </div>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+              <h2 className="mb-2 font-medium">Match a reference (Phase 3)</h2>
+              <p className="mb-2 text-xs text-zinc-500">
+                Paste a public reel/video link to extract its cut timing and pacing as a structural brief for the agent —
+                never the reference&apos;s actual video or audio (see DECISIONS.md ADR-002). Most links will fail closed:
+                official platform APIs rarely expose a raw downloadable video URL, and this never falls back to scraping.
+              </p>
+              <div className="flex gap-2">
+                <input
+                  className="flex-1 rounded border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+                  value={referenceUrl}
+                  onChange={(e) => setReferenceUrl(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleAnalyzeReference()}
+                  placeholder="https://instagram.com/reel/..."
+                  disabled={referenceBusy}
+                />
+                <button
+                  className="rounded border border-zinc-300 px-4 py-2 text-sm hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-900"
+                  onClick={handleAnalyzeReference}
+                  disabled={referenceBusy || !referenceUrl.trim()}
+                >
+                  {referenceBusy ? "Analyzing…" : "Analyze"}
+                </button>
+              </div>
+              {referenceProfiles.length > 0 && (
+                <ul className="mt-3 flex flex-col gap-1 text-sm">
+                  {referenceProfiles.map((p) => (
+                    <li key={p.id} className="flex items-center gap-2">
+                      <input
+                        type="radio"
+                        name="reference-profile"
+                        checked={selectedReferenceProfileId === p.id}
+                        disabled={p.status !== "ready"}
+                        onChange={() => setSelectedReferenceProfileId(p.id)}
+                      />
+                      <span className="truncate text-zinc-600 dark:text-zinc-400">{p.source_url}</span>
+                      <span className="font-mono text-xs">{p.status}</span>
+                      {p.error_msg && <span className="text-xs text-red-500">{p.error_msg}</span>}
+                    </li>
+                  ))}
+                  {selectedReferenceProfileId && (
+                    <button
+                      className="mt-1 w-fit text-xs text-zinc-500 underline"
+                      onClick={() => setSelectedReferenceProfileId(null)}
+                    >
+                      Clear selection
+                    </button>
+                  )}
+                </ul>
+              )}
+              {selectedReferenceProfileId && (
+                <p className="mt-2 text-xs text-amber-600">
+                  Selected — the next agent request below will use this structural profile as a brief.
+                </p>
               )}
             </div>
 

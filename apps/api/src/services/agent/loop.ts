@@ -3,6 +3,7 @@ import { pool } from "../../db/pool.js";
 import { getCurrentEDL, listRecentOperations } from "../../repositories/edl.js";
 import { listMediaForProject } from "../../repositories/media.js";
 import { getMediaAnalysis, type MediaAnalysisRow } from "../../repositories/media_analysis.js";
+import { getReferenceProfile } from "../../repositories/reference_profiles.js";
 import { performOperation } from "../edl/mutate.js";
 import { AGENT_TURN_COST_CREDITS, debitCredits, InsufficientCreditsError } from "../credits.js";
 import { createAgentClient, type AgentClient, type AgentMessage } from "./client.js";
@@ -45,6 +46,9 @@ export async function runAgentEdit(params: {
   userId: string;
   prompt: string;
   client?: AgentClient;
+  /** Phase 3 (ADR-002): a structural brief only — the agent still edits via the ordinary tool
+   * set (ROADMAP.md's Phase 3 exit criteria), never a special "replicate reference" tool. */
+  referenceProfileId?: string;
 }): Promise<AgentEditResult> {
   const agentClient = params.client ?? createAgentClient();
 
@@ -60,6 +64,13 @@ export async function runAgentEdit(params: {
   let edlVersionId: string | null = current?.id ?? null;
   const recentOperations = await listRecentOperations(params.projectId, RECENT_OPERATIONS_HISTORY_LIMIT);
 
+  const referenceProfile = params.referenceProfileId ? await getReferenceProfile(params.referenceProfileId) : null;
+  if (params.referenceProfileId && referenceProfile?.project_id !== params.projectId) {
+    // Scoped the same way getEDLVersionForProject scopes version ids — one project's reference
+    // profile id can't be used to peek into another project's analysis.
+    throw new Error(`reference profile not found for this project: ${params.referenceProfileId}`);
+  }
+
   const systemPrompt = buildSystemPrompt();
   const userPromptText = buildUserPrompt({
     prompt: params.prompt,
@@ -67,6 +78,7 @@ export async function runAgentEdit(params: {
     analysisByMediaId,
     currentEDL: edl,
     recentOperations,
+    referenceProfile: referenceProfile?.status === "ready" ? referenceProfile.structural_profile : null,
   });
 
   const messages: AgentMessage[] = [{ role: "user", content: [{ type: "text", text: userPromptText }] }];

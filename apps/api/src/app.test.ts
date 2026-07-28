@@ -108,4 +108,45 @@ describe("route wiring — every documented endpoint actually matches its intend
     expect(isExpressDefault404(res)).toBe(false);
     expect(res.status).toBe(404); // our own JSON 404 (VersionNotFoundError), unknown version id
   });
+
+  it("POST /projects/:projectId/clips/:clipId/ai-cutout", async () => {
+    const { projectId } = await seedUserAndProject();
+    const res = await request(app)
+      .post(`/projects/${projectId}/clips/${randomUUID()}/ai-cutout`)
+      .send({ settings: { background_source: "transparent" } });
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(400); // our own AiCutoutRequestError JSON (unknown clip), not Express's default
+  });
+
+  it("GET /projects/:projectId/clips/:clipId/ai-cutout", async () => {
+    const res = await request(app).get(`/projects/${randomUUID()}/clips/${randomUUID()}/ai-cutout`);
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(200);
+    expect(res.body).toBeNull();
+  });
+
+  it("POST /internal/cutouts/:cutoutId/ready — ML sidecar callback", async () => {
+    const res = await request(app).post(`/internal/cutouts/${randomUUID()}/ready`).send({ matte_key: "mattes/x.webm" });
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(204);
+  });
+
+  it("POST /projects/:projectId/reference-profiles", async () => {
+    const { projectId } = await seedUserAndProject();
+    const res = await request(app).post(`/projects/${projectId}/reference-profiles`).send({ url: "https://example.com/not-a-real-post" });
+    expect(isExpressDefault404(res)).toBe(false);
+    // 422 (our ReferenceAnalysisError, ADR-002 fail-closed) in the common case; 500 only if this
+    // environment has neither STUB_REFERENCE_CLIENT nor a real Instagram token configured at all
+    // (same tolerance as the /edits route above for STUB_AGENT/ANTHROPIC_API_KEY) — either way,
+    // the point of this test is that the route itself matched.
+    expect([422, 500]).toContain(res.status);
+  });
+
+  it("GET /projects/:projectId/reference-profiles", async () => {
+    const { projectId } = await seedUserAndProject();
+    const res = await request(app).get(`/projects/${projectId}/reference-profiles`);
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body)).toBe(true);
+  });
 });

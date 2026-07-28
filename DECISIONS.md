@@ -42,6 +42,31 @@ metadata route is unavailable for a given URL — fail closed instead. Do not pe
 audio or reference frames anywhere, even temporarily, beyond the analysis job's in-memory
 processing. This decision needs a legal sign-off before Phase 3 engineering starts (SRD §6, §12).
 
+**Addendum (2026-07-28): sign-off given, Phase 3 engineering scope.** The project decision-maker
+authorized proceeding on this structural-pattern-only basis. Practical notes from building it:
+
+- "Official platform metadata" in practice rarely hands back a directly fetchable video URL for
+  an arbitrary public post — most platforms' oEmbed responses give an embed HTML snippet and a
+  thumbnail, not raw media, and a real downloadable URL typically requires Business-tier API
+  access the post's owner (not the requester) controls. This means "no official media URL
+  available, fail closed" is the *common* path for most input URLs, not a rare edge case — the
+  reference-analyzer is expected to decline most links it's given. That's the intended, honest
+  behavior per this ADR, not a bug to route around with a scraper.
+- `services/reference/metadata-client.ts` follows the same interface-injection pattern as
+  `AgentClient`/`StubAgentClient` (ADR-014's neighbor pattern): a `ReferenceMetadataClient`
+  interface, a real platform implementation, and a deterministic stub (`STUB_REFERENCE_CLIENT`)
+  that resolves to a local fixture so the in-memory-analysis-then-discard pipeline is testable
+  without live platform credentials.
+- Structural profile fields actually implemented: cut timing offsets and a pacing curve (average
+  shot length in sliding windows), both derived from the existing `scenes.py`/`beats.py`
+  pipelines reused per this ADR's "understanding pipelines" language. Transition type is reported
+  as `"cut"` for every detected boundary — PySceneDetect's content-threshold detector finds hard
+  cuts, not crossfades/wipes, and classifying transition *type* would need a dedicated model this
+  session didn't build. Text-overlay timing pattern is **not implemented** — it needs OCR or a
+  trained text-region detector, a distinct capability from anything already in the ML sidecar, and
+  a heuristic stand-in would produce plausible-looking but unvalidated data, which is worse than
+  an honestly empty field. Both are documented gaps in `ROADMAP.md`, not silent omissions.
+
 ---
 
 ## ADR-003: Export-and-Download Ships Before Direct Instagram Publishing

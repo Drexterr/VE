@@ -11,11 +11,16 @@ agentRouter.post(
     const project = await getProject(req.params.projectId);
     if (!project) return res.status(404).json({ error: "project not found" });
 
-    const { prompt } = req.body ?? {};
+    const { prompt, reference_profile_id } = req.body ?? {};
     if (!prompt || typeof prompt !== "string") return res.status(400).json({ error: "prompt is required" });
 
     try {
-      const result = await runAgentEdit({ projectId: req.params.projectId, userId: project.user_id, prompt });
+      const result = await runAgentEdit({
+        projectId: req.params.projectId,
+        userId: project.user_id,
+        prompt,
+        referenceProfileId: typeof reference_profile_id === "string" ? reference_profile_id : undefined,
+      });
       res.status(201).json(result);
     } catch (err) {
       if (err instanceof InsufficientCreditsError) return res.status(402).json({ error: err.message });

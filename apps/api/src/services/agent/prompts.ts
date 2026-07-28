@@ -33,6 +33,14 @@ export function buildSystemPrompt(): string {
     "clip(s) from that history and the current EDL and issue incremental tool calls against them",
     "(trim_clip, move_clip, apply_speed_ramp, remove_clip + add_clip_to_timeline, etc.) instead of",
     "re-building the whole timeline.",
+    "",
+    "If a 'Reference structural profile' is provided below (Phase 3), it describes the *pattern*",
+    "of a reference video someone liked — cut timing, pacing, transitions — never its actual",
+    "content (this system never downloads or stores that video). Use it as a structural brief:",
+    "apply a similar cut rhythm and pacing to the user's OWN footage and audio, using the exact",
+    "same tools you'd use for any other request (trim_clip, move_clip, add_transition, etc.).",
+    "There is no dedicated 'apply reference' tool — you make the same kind of judgment calls you",
+    "always do, just informed by this extra structural context.",
   ].join("\n");
 }
 
@@ -42,6 +50,7 @@ export function buildUserPrompt(params: {
   analysisByMediaId: Map<string, MediaAnalysisRow>;
   currentEDL: EDL;
   recentOperations?: OperationLogEntry[];
+  referenceProfile?: unknown;
 }): string {
   const mediaSummaries = params.media.map((m) => {
     const analysis = params.analysisByMediaId.get(m.id);
@@ -72,7 +81,7 @@ export function buildUserPrompt(params: {
     .reverse()
     .map((op) => `[${op.actor}] ${op.tool}(${JSON.stringify(op.args)})${op.reasoning ? ` — ${op.reasoning}` : ""}`);
 
-  return [
+  const lines = [
     `User request: ${params.prompt}`,
     "",
     "Available source media (this project's uploaded, analyzed footage):",
@@ -81,8 +90,17 @@ export function buildUserPrompt(params: {
     "Recent edit history for this project, oldest first (empty if this is the first edit — use",
     "this to understand what already exists on the timeline and why, for follow-up requests):",
     historyLines.join("\n") || "(no prior edits)",
-    "",
-    "Current EDL state (empty tracks if this is the first edit):",
-    JSON.stringify(params.currentEDL),
-  ].join("\n");
+  ];
+
+  if (params.referenceProfile) {
+    lines.push(
+      "",
+      "Reference structural profile (Phase 3 — pattern only, see system prompt; this is NOT the",
+      "reference video's content, just cut timing/pacing/transition metadata extracted from it):",
+      JSON.stringify(params.referenceProfile),
+    );
+  }
+
+  lines.push("", "Current EDL state (empty tracks if this is the first edit):", JSON.stringify(params.currentEDL));
+  return lines.join("\n");
 }

@@ -27,4 +27,12 @@ export const config = {
   // whole new process per unit of extra throughput, up to the point CPU contention makes it not
   // worth it. Default of 2 chosen empirically via scripts/load-test-renders.ts — see its findings.
   renderWorkerConcurrency: Number(process.env.RENDER_WORKER_CONCURRENCY ?? 2),
+  // Phase 3 / ADR-002: same interface-injection pattern as STUB_AGENT — a deterministic stand-in
+  // for the official-platform-metadata resolution step, since most dev/CI environments won't
+  // have real Instagram Graph API credentials.
+  stubReferenceClient: process.env.STUB_REFERENCE_CLIENT === "true",
+  // Only meaningful when stubReferenceClient is true — an http(s) URL the ML sidecar can fetch,
+  // standing in for "the official media URL a real platform API would have resolved."
+  stubReferenceMediaUrl: process.env.STUB_REFERENCE_MEDIA_URL ?? "",
+  instagramOEmbedAccessToken: process.env.INSTAGRAM_OEMBED_ACCESS_TOKEN ?? "",
 };

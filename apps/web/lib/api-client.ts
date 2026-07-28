@@ -36,6 +36,16 @@ export type AiCutout = {
   error_msg: string | null;
 };
 
+export type ReferenceProfile = {
+  id: string;
+  project_id: string;
+  source_url: string;
+  platform: string | null;
+  status: "pending" | "ready" | "failed";
+  structural_profile: unknown;
+  error_msg: string | null;
+};
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_URL}${path}`, {
     ...init,
@@ -79,8 +89,19 @@ export const api = {
       body: JSON.stringify({ operation }),
     }),
 
-  runAgentEdit: (projectId: string, prompt: string) =>
-    request<AgentEditResult>(`/projects/${projectId}/edits`, { method: "POST", body: JSON.stringify({ prompt }) }),
+  runAgentEdit: (projectId: string, prompt: string, referenceProfileId?: string) =>
+    request<AgentEditResult>(`/projects/${projectId}/edits`, {
+      method: "POST",
+      body: JSON.stringify({ prompt, reference_profile_id: referenceProfileId }),
+    }),
+
+  // Phase 3 / ADR-002: analysis is synchronous (short-form clip, same reasoning as the agent
+  // loop not being queued) — this call returns once the structural profile is ready or the
+  // request fails closed (no official metadata route for the URL).
+  analyzeReference: (projectId: string, url: string) =>
+    request<ReferenceProfile>(`/projects/${projectId}/reference-profiles`, { method: "POST", body: JSON.stringify({ url }) }),
+
+  listReferenceProfiles: (projectId: string) => request<ReferenceProfile[]>(`/projects/${projectId}/reference-profiles`),
 
   createRender: (projectId: string, preview = false) =>
     request<RenderJob>(`/projects/${projectId}/renders`, {

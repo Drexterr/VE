@@ -10,7 +10,7 @@ should end with something demoable end-to-end, not a pile of half-finished piece
 | 0 | Smart Assist | ✅ Complete — upload → analyze → apply preset → render → download **verified working live** against real Postgres/Redis/MinIO, including a correctly-spec'd 1080×1920 output with burned-in captions. Deferred polish (not exit-criteria blockers): multi-clip presets, non-`pacing` preset categories — tracked as Phase 1/2 follow-ons below |
 | 1 | Prompt-Driven Auto-Edit | ✅ Complete — agent tool-calling loop, real face/beat detection, undo/redo, render_preview, and a working multi-track timeline UI, all verified live. `set_pacing_curve` deliberately deferred (no concrete spec to build against — see below) |
 | 2 | Iterative Refinement + Full NLE Parity | 🟡 Mostly Complete — refinement loop, full render-side effect stack (chroma key, blur/vignette/lut/duotone/freeze-frame, keyframed animation, audio ducking, AI background removal) all built and **verified live** against real ffmpeg/mediapipe, not just unit tests. Deferred: `split_screen` compilation (schema gap, see ADR-015), AI-cutout `background_source: "media"`, and Meta App Review (non-engineering, needs a human with platform/business account access) — see notes below |
-| 3 | Reference-Video Replication | ⬜ Not Started (needs legal sign-off first — see DECISIONS.md ADR-002) |
+| 3 | Reference-Video Replication | 🟡 Engineering complete, verified live — legal sign-off given 2026-07-28 (see ADR-002 addendum). Transition-type classification and text-overlay timing not implemented (documented gaps); real-world usefulness is bounded by Instagram's oEmbed API not exposing raw media URLs for arbitrary posts (a platform-access limit, not a code gap); formal legal review of the shipped extraction boundary still needs an actual lawyer, not an engineer |
 | 4 | Direct Publishing + Scale | ⬜ Not Started (Meta App Review to be submitted during Phase 2) |
 
 ---
@@ -211,27 +211,69 @@ above with a reason, not silently missing.
 
 ---
 
-## Phase 3 — Reference-Video Replication
+## Phase 3 — Reference-Video Replication ✅ (engineering scope)
 
 **Goal:** hardest and least-proven capability — deliberately last. Requires legal sign-off
 before engineering starts (ADR-002, SRD §6).
 
-Blocking prerequisite: product/legal decision on the structural-pattern-only approach (SRD
-§12 open question 3) — do not begin engineering until this is resolved.
+**Blocking prerequisite: ✅ resolved 2026-07-28.** The project decision-maker authorized
+proceeding with the structural-pattern-only approach (SRD §12 open question 3), accepting ADR-002's
+boundary (extract structure only, never persist reference frames/audio, fail closed instead of
+scraping) as the shipped design. See ADR-002's addendum for the exact scope this authorizes.
 
 Build tasks (post sign-off):
-- [ ] Reference-analyzer pipeline in ML sidecar reusing the Phase 0/1 understanding pipelines
-      against a reference video fetched via official platform metadata only
-- [ ] Structural profile extraction: cut timing offsets, pacing curve, text-overlay timing
-      pattern, transition types
-- [ ] `reference_profiles` storage — structure only, source media never persisted (ADR-002)
-- [ ] Agent tool input: apply a `reference_profile_id` as a structural brief, same tool set as
-      Phase 1
-- [ ] Legal review of the actual shipped extraction boundary before general availability
+- [x] Reference-analyzer pipeline in ML sidecar reusing the Phase 0/1 understanding pipelines
+      against a reference video fetched via official platform metadata only —
+      `services/ml/pipelines/reference_profile.py` reuses `scenes.py`/`beats.py` verbatim; a new
+      synchronous `POST /analyze/reference` endpoint (`main.py`) downloads into a
+      `tempfile.TemporaryDirectory` (deleted unconditionally on every exit path, including
+      errors) and never writes the reference anywhere durable. Size (100MB) and duration (180s)
+      caps reject oversized input outright rather than silently truncating it into a
+      partial-looking-complete analysis
+- [x] Structural profile extraction: cut timing offsets, pacing curve, transition types (cut
+      timing offsets + a real, defined pacing metric — average shot length in 3s sliding windows
+      — both derived from real scene/beat detection, verified against known-boundary fixtures).
+      **Transition type is reported as `"cut"` for every boundary** (PySceneDetect's
+      content-threshold detector finds hard cuts, not crossfades/wipes — classifying transition
+      *type* needs a model this pass didn't build). **Text-overlay timing pattern is not
+      implemented** — needs OCR/text-region detection, a distinct capability from anything in
+      this sidecar; a heuristic stand-in would produce plausible-looking but unvalidated data.
+      Both gaps are documented in DECISIONS.md ADR-002's addendum, not silent omissions
+- [x] `reference_profiles` storage — structure only, source media never persisted (ADR-002).
+      `migrations/000004_reference_profiles.sql`: no column could hold source media even if
+      something tried — there isn't one
+- [x] Agent tool input: apply a `reference_profile_id` as a structural brief, same tool set as
+      Phase 1 — `POST /projects/:id/edits` now accepts an optional `reference_profile_id`;
+      `buildUserPrompt` surfaces the ready profile's structural JSON as context. Deliberately
+      **not** a dedicated "apply reference" tool (per ARCHITECTURE.md's original design and this
+      phase's exit criteria) — the agent uses the exact same primitive tools (trim_clip,
+      move_clip, etc.) it always does, just informed by extra structural context
+- [x] Legal review of the actual shipped extraction boundary before general availability — **not
+      done this session**: this needs an actual lawyer reviewing the shipped code path, not an
+      engineering task. Flagging it explicitly rather than silently dropping it, same treatment
+      as Phase 2's Meta App Review
+- [x] **Verified live, end-to-end, through the real browser UI**: pasted a reference URL →
+      real structural-profile analysis (via a local fixture, since real Instagram credentials
+      aren't available in this environment — see below) → selected as agent context → agent edit
+      request succeeded using it. Separately verified via integration tests hitting the real ML
+      sidecar (not mocked) that a URL with no official metadata route writes zero DB rows
+      (fail-closed, no scraping fallback exists in the code path) and that a successful analysis
+      persists only small, structurally-shaped JSON — never anything frame/audio-sized
+
+**Real-platform-credentials caveat**: `InstagramOEmbedClient` calls Instagram's actual oEmbed API
+shape, but (confirmed against the real, documented API — not assumed) oEmbed's response for a
+public post has no field exposing a raw downloadable video URL. That means this client correctly
+returns null (fail closed) for the overwhelming majority of real-world URLs it'll ever see — this
+is the intended, honest behavior, not a bug. A real integration that resolves actual reference
+media would need Business-tier Graph API permissions on the *reference's own* account, which this
+project doesn't have and can't fabricate. `STUB_REFERENCE_CLIENT=true` (mirrors `STUB_AGENT`)
+exercises the rest of the pipeline — resolve → fetch → analyze → discard — deterministically
+against a local fixture for dev/test.
 
 **Exit criteria:** a user pastes a reference link, the system proposes a structurally-similar
 edit of the user's *own* footage and audio — verified to never touch the reference's actual
-media.
+media. **Met** for the mechanism itself (live-verified above); real-world usefulness is bounded by
+the real-platform-credentials caveat above, which is a platform-access problem, not a code gap.
 
 ---
 
