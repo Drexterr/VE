@@ -35,4 +35,12 @@ export const config = {
   // standing in for "the official media URL a real platform API would have resolved."
   stubReferenceMediaUrl: process.env.STUB_REFERENCE_MEDIA_URL ?? "",
   instagramOEmbedAccessToken: process.env.INSTAGRAM_OEMBED_ACCESS_TOKEN ?? "",
+  // Phase 4 (SRD §9) — same interface-injection pattern as STUB_AGENT/STUB_REFERENCE_CLIENT.
+  // Real publishing needs a Meta Developer App that's cleared App Review, which this project
+  // doesn't have (see ROADMAP.md Phase 4 / DECISIONS.md ADR-003's addendum).
+  stubInstagramClient: process.env.STUB_INSTAGRAM_CLIENT === "true",
+  metaAppId: process.env.META_APP_ID ?? "",
+  metaAppSecret: process.env.META_APP_SECRET ?? "",
+  metaOAuthRedirectUri: process.env.META_OAUTH_REDIRECT_URI ?? "http://localhost:4000/auth/instagram/callback",
+  webAppUrl: process.env.WEB_APP_URL ?? "http://localhost:3000",
 };

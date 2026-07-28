@@ -22,6 +22,16 @@ rawRedis.on("error", (err) => console.error("[redis:ingest-queue]", err.message)
 
 export const renderQueue = new Queue("render", { connection });
 
+// Phase 4 / ADR-007's pattern: publish is TS-producer, TS-consumer (workers/publish-worker.ts),
+// so BullMQ, same reasoning as `render`. It polls a Meta container's status (SRD §9's
+// async publish model) rather than doing real render work, but it's still slow/non-interactive
+// enough that it must never run inline in the request handler.
+export const publishQueue = new Queue("publish", { connection });
+
+export async function enqueuePublishJob(payload: { publish_job_id: string }): Promise<void> {
+  await publishQueue.add("publish", payload);
+}
+
 export const INGEST_QUEUE_KEY = "reels:ingest:queue";
 
 export async function enqueueIngestJob(payload: { media_id: string; storage_key: string }): Promise<void> {

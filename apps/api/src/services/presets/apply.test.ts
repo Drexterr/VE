@@ -83,4 +83,29 @@ describe("applyPreset", () => {
     expect(ops.rows.length).toBeGreaterThan(1);
     expect(ops.rows.every((r) => r.tool === "init_project" || typeof r.reasoning === "string")).toBe(true);
   });
+
+  it("applies a pacing preset's referenced transition_pack between highlight clips (ADR-006 composability)", async () => {
+    const userId = await seedUser();
+    const project = await createProjectWithDefaultTimeline(userId, "test-transitions");
+    await seedReadyMedia(
+      project.id,
+      [
+        { start_sec: 0, end_sec: 10 },
+        { start_sec: 10, end_sec: 20 },
+        { start_sec: 20, end_sec: 30 },
+      ],
+      [],
+      30,
+    );
+
+    const result = await applyPreset({ projectId: project.id, presetId: "smooth_story_30s" });
+    const { rows: edlRows } = await pool.query("SELECT edl FROM edl_versions WHERE id = $1", [result.edlVersionId]);
+    const videoTrack = edlRows[0].edl.tracks.find((t: { kind: string }) => t.kind === "video");
+
+    expect(videoTrack.clips.length).toBeGreaterThan(1);
+    expect(videoTrack.clips[0].transitions).toBeUndefined(); // first clip never gets a transitions.in
+    for (const clip of videoTrack.clips.slice(1)) {
+      expect(clip.transitions.in).toEqual({ type: "crossfade", duration_sec: 0.4 }); // crossfade_pack's config
+    }
+  });
 });

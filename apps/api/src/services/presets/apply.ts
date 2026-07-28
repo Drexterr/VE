@@ -40,9 +40,15 @@ export async function applyPreset(params: { projectId: string; presetId: string 
       ? selectHighlights(scenes, words, targetDuration)
       : [{ start_sec: 0, end_sec: Math.min(media.duration_sec ?? targetDuration, targetDuration) }];
 
+  // ADR-006 pays off here: a "transition_pack" preset is itself just data (a transition type +
+  // duration), referenced by id from the pacing preset's own config — composing two presets is a
+  // config lookup, not new code per combination.
+  const transitionPackPresetId = preset.config.transition_pack_preset_id as string | undefined;
+  const transitionPack = transitionPackPresetId ? await getPreset(transitionPackPresetId) : null;
+
   let lastVersionId = "";
   let cumulativeStart = 0;
-  for (const scene of highlightScenes) {
+  for (const [index, scene] of highlightScenes.entries()) {
     const clip: Clip = {
       id: randomUUID(),
       media_id: media.id,
@@ -51,12 +57,20 @@ export async function applyPreset(params: { projectId: string; presetId: string 
       start_time_sec: cumulativeStart,
       effects: [],
       keyframes: [],
+      // The transition renders between this clip and the one before it (compile.ts's
+      // buildTransitionChain reads transitions.in), so the first clip never gets one.
+      transitions:
+        transitionPack && index > 0
+          ? { in: { type: transitionPack.config.type as string, duration_sec: transitionPack.config.duration_sec as number } }
+          : undefined,
     };
     const result = await performOperation({
       projectId: params.projectId,
       actor: "user",
       rawOperation: { tool: "add_clip_to_timeline", track_id: DEFAULT_VIDEO_TRACK_ID, clip },
-      reasoning: `preset "${preset.name}": highlight scene [${scene.start_sec}s, ${scene.end_sec}s) selected for speech density`,
+      reasoning: `preset "${preset.name}": highlight scene [${scene.start_sec}s, ${scene.end_sec}s) selected for speech density${
+        transitionPack && index > 0 ? `, "${transitionPack.name}" transition in` : ""
+      }`,
     });
     lastVersionId = result.edlVersionId;
     cumulativeStart += scene.end_sec - scene.start_sec;

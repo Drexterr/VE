@@ -29,6 +29,12 @@ describe("compileEDL: render_preview vs render_final", () => {
     expect(compiled.args).toContain("23");
   });
 
+  it("enables +faststart so exports are progressively playable, not just fast to encode (NFR-6)", () => {
+    const compiled = compileEDL(edlWithOneClip(), mediaPaths, "/tmp/out.mp4", "/tmp");
+    expect(compiled.args).toContain("-movflags");
+    expect(compiled.args[compiled.args.indexOf("-movflags") + 1]).toBe("+faststart");
+  });
+
   it("produces a smaller, faster-preset render for 'preview' quality", () => {
     const compiled = compileEDL(edlWithOneClip(), mediaPaths, "/tmp/out.mp4", "/tmp", "preview");
     const filterComplex = compiled.args[compiled.args.indexOf("-filter_complex") + 1];

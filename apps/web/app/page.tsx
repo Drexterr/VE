@@ -3,7 +3,16 @@
 import type { EDL, Operation } from "@reels/edl-schema";
 import { useEffect, useState } from "react";
 import { Timeline } from "@/components/timeline/Timeline";
-import { api, type AgentEditResult, type Media, type Preset, type Project, type ReferenceProfile, type RenderJob } from "@/lib/api-client";
+import {
+  api,
+  type AgentEditResult,
+  type Media,
+  type Preset,
+  type Project,
+  type PublishJob,
+  type ReferenceProfile,
+  type RenderJob,
+} from "@/lib/api-client";
 
 // Phase 0 (ROADMAP.md): upload clips, apply a preset, watch ingest status, kick off a render.
 // Phase 1 adds the prompt bar (agent tool-calling loop) and the Timeline component below —
@@ -25,10 +34,21 @@ export default function Home() {
   const [referenceBusy, setReferenceBusy] = useState(false);
   const [referenceProfiles, setReferenceProfiles] = useState<ReferenceProfile[]>([]);
   const [selectedReferenceProfileId, setSelectedReferenceProfileId] = useState<string | null>(null);
+  const [instagramConnected, setInstagramConnected] = useState<"unknown" | "connected" | "error">("unknown");
+  const [publishJob, setPublishJob] = useState<PublishJob | null>(null);
+  const [publishCaption, setPublishCaption] = useState("");
 
   useEffect(() => {
     setUserId(localStorage.getItem("dev_user_id") ?? "");
     api.listPresets().then(setPresets).catch(() => {});
+
+    // Phase 4: GET /auth/instagram/callback redirects back here with one of these params.
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("instagram_connected")) setInstagramConnected("connected");
+    if (params.has("instagram_connect_error")) setInstagramConnected("error");
+    if (params.has("instagram_connected") || params.has("instagram_connect_error")) {
+      window.history.replaceState({}, "", window.location.pathname);
+    }
   }, []);
 
   useEffect(() => {
@@ -48,6 +68,14 @@ export default function Home() {
     }, 2000);
     return () => clearInterval(interval);
   }, [render]);
+
+  useEffect(() => {
+    if (!publishJob || publishJob.status === "published" || publishJob.status === "failed") return;
+    const interval = setInterval(() => {
+      api.getPublishJob(publishJob.id).then(setPublishJob).catch(() => {});
+    }, 2000);
+    return () => clearInterval(interval);
+  }, [publishJob]);
 
   async function handleCreateProject() {
     setError(null);
@@ -135,6 +163,19 @@ export default function Home() {
     setError(null);
     try {
       setRender(await api.createRender(project.id, preview));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  // Phase 4 (SRD §9): only reachable once a render has actually completed — the route itself
+  // also validates this (and the Reels duration cap, and the connection, and the rate limit)
+  // server-side, this is just an early, friendlier check.
+  async function handlePublish() {
+    if (!project || !render || render.status !== "completed") return;
+    setError(null);
+    try {
+      setPublishJob(await api.requestPublish(project.id, render.id, publishCaption || undefined));
     } catch (e) {
       setError(String(e));
     }
@@ -365,6 +406,47 @@ export default function Home() {
               )}
               {error?.includes("402") && (
                 <p className="mt-1 text-sm text-amber-600">Insufficient credits — see credits_ledger (ADR-008).</p>
+              )}
+            </div>
+
+            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+              <h2 className="mb-2 font-medium">Publish to Instagram (Phase 4)</h2>
+              <p className="mb-2 text-xs text-zinc-500">
+                Requires a Meta Developer App cleared through App Review (SRD §9) — not something this environment has;
+                the connect/publish flow below is real but will only work end-to-end against real Meta credentials.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  className="rounded border border-zinc-300 px-3 py-1.5 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900"
+                  href={api.instagramConnectUrl(project.user_id)}
+                >
+                  Connect Instagram
+                </a>
+                {instagramConnected === "connected" && <span className="text-xs text-emerald-600">Connected</span>}
+                {instagramConnected === "error" && <span className="text-xs text-red-500">Connection failed</span>}
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <input
+                  className="flex-1 rounded border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+                  value={publishCaption}
+                  onChange={(e) => setPublishCaption(e.target.value)}
+                  placeholder="Caption (optional)"
+                />
+                <button
+                  className="rounded border border-zinc-300 px-4 py-2 text-sm hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-900"
+                  onClick={handlePublish}
+                  disabled={!render || render.status !== "completed"}
+                >
+                  Publish
+                </button>
+              </div>
+              {!render && <p className="mt-1 text-xs text-zinc-500">Render final first — publishing needs a completed render.</p>}
+              {publishJob && (
+                <p className="mt-2 text-sm">
+                  Publish {publishJob.id}: <span className="font-mono">{publishJob.status}</span>
+                  {publishJob.ig_media_id && <span> — IG media id: {publishJob.ig_media_id}</span>}
+                  {publishJob.error_msg && <span className="text-red-500"> ({publishJob.error_msg})</span>}
+                </p>
               )}
             </div>
           </>

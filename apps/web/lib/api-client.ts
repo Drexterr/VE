@@ -17,8 +17,19 @@ export type RenderJob = {
   id: string;
   status: "queued" | "processing" | "completed" | "failed";
   output_key: string | null;
+  duration_sec: number | null;
   error_msg: string | null;
   download_url: string | null;
+};
+
+export type PublishJob = {
+  id: string;
+  render_job_id: string;
+  status: "container_created" | "processing" | "published" | "failed";
+  ig_container_id: string | null;
+  ig_media_id: string | null;
+  caption: string | null;
+  error_msg: string | null;
 };
 
 export type AgentEditResult = {
@@ -139,4 +150,16 @@ export const api = {
 
   getAiCutoutStatus: (projectId: string, clipId: string) =>
     request<AiCutout | null>(`/projects/${projectId}/clips/${clipId}/ai-cutout`),
+
+  // Phase 4 (SRD §9): GET /auth/instagram/start is a redirect, not a fetch target — this just
+  // builds the URL for the caller to navigate the browser to (Meta's OAuth consent screen).
+  instagramConnectUrl: (userId: string) => `${API_URL}/auth/instagram/start?user_id=${encodeURIComponent(userId)}`,
+
+  requestPublish: (projectId: string, renderId: string, caption?: string) =>
+    request<PublishJob>(`/projects/${projectId}/renders/${renderId}/publish`, {
+      method: "POST",
+      body: JSON.stringify({ caption }),
+    }),
+
+  getPublishJob: (id: string) => request<PublishJob>(`/publish-jobs/${id}`),
 };

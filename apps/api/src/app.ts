@@ -5,8 +5,10 @@ import { aiCutoutRouter, cutoutCallbackRouter } from "./routes/ai-cutout.js";
 import { analysisRouter } from "./routes/analysis.js";
 import { edlRouter } from "./routes/edl.js";
 import { mediaRouter } from "./routes/media.js";
+import { metricsRouter } from "./routes/metrics.js";
 import { presetsRouter } from "./routes/presets.js";
 import { projectsRouter } from "./routes/projects.js";
+import { publishRouter } from "./routes/publish.js";
 import { referenceRouter } from "./routes/reference.js";
 import { rendersRouter } from "./routes/renders.js";
 
@@ -27,6 +29,8 @@ export function createApp() {
   app.use("/projects", referenceRouter); // mounts POST/GET /projects/:projectId/reference-profiles
   app.use("/", rendersRouter); // mounts POST /projects/:projectId/renders + GET /renders/:id
   app.use("/presets", presetsRouter);
+  app.use("/", publishRouter); // mounts /auth/instagram/*, POST .../publish, GET /publish-jobs/:id
+  app.use("/", metricsRouter); // mounts GET /internal/metrics/queues (autoscaling signal, NFR-6)
 
   // last-resort error handler — surfaces unexpected errors as 500 instead of hanging the request
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

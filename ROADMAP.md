@@ -11,7 +11,7 @@ should end with something demoable end-to-end, not a pile of half-finished piece
 | 1 | Prompt-Driven Auto-Edit | ✅ Complete — agent tool-calling loop, real face/beat detection, undo/redo, render_preview, and a working multi-track timeline UI, all verified live. `set_pacing_curve` deliberately deferred (no concrete spec to build against — see below) |
 | 2 | Iterative Refinement + Full NLE Parity | 🟡 Mostly Complete — refinement loop, full render-side effect stack (chroma key, blur/vignette/lut/duotone/freeze-frame, keyframed animation, audio ducking, AI background removal) all built and **verified live** against real ffmpeg/mediapipe, not just unit tests. Deferred: `split_screen` compilation (schema gap, see ADR-015), AI-cutout `background_source: "media"`, and Meta App Review (non-engineering, needs a human with platform/business account access) — see notes below |
 | 3 | Reference-Video Replication | 🟡 Engineering complete, verified live — legal sign-off given 2026-07-28 (see ADR-002 addendum). Transition-type classification and text-overlay timing not implemented (documented gaps); real-world usefulness is bounded by Instagram's oEmbed API not exposing raw media URLs for arbitrary posts (a platform-access limit, not a code gap); formal legal review of the shipped extraction boundary still needs an actual lawyer, not an engineer |
-| 4 | Direct Publishing + Scale | ⬜ Not Started (Meta App Review to be submitted during Phase 2) |
+| 4 | Direct Publishing + Scale | 🟡 Engineering complete, verified live against a stub Meta client — the container-create/poll/publish state machine, OAuth connect flow, rate limiting, and duration validation all work end-to-end. **Real publishing is still blocked on Meta App Review** (flagged non-engineering back in Phase 2, still not submitted — needs a human with Business account access). Also found and fixed a real, previously-invisible bug while building this: `add_transition` validated and "applied" since Phase 1 but the render compiler never actually rendered a transition — always hard-cut regardless (see ADR-016's neighbor fix) |
 
 ---
 
@@ -277,23 +277,70 @@ the real-platform-credentials caveat above, which is a platform-access problem, 
 
 ---
 
-## Phase 4 — Direct Publishing + Scale
+## Phase 4 — Direct Publishing + Scale 🟡
 
 **Goal:** depends on Meta's review lead time (started in Phase 2); optimize render cost/perf;
 expand preset library.
 
 Build tasks:
-- [ ] Instagram Graph API integration: Business-account + Facebook Page connection flow
-- [ ] Container-based publish flow: create container → poll status → publish (async, per §9)
-- [ ] Respect the 100 posts/24h cap; validate current duration/size limits against live docs
-      at build time (SRD §9 — these figures shift)
-- [ ] Cost/perf optimization pass on the render tier (encoding presets, worker autoscaling
-      tuning, GPU utilization for AI-cutout jobs)
-- [ ] Expanded, actively-curated preset library (ADR-006's data-driven design pays off here —
-      this should be a content/product cadence, not an engineering one)
+- [x] Instagram Graph API integration: Business-account + Facebook Page connection flow —
+      `services/publish/instagram-client.ts`'s `InstagramClient` interface (real
+      `MetaGraphInstagramClient` + `StubInstagramClient`, mirroring `AgentClient`/
+      `ReferenceMetadataClient`'s pattern, ADR-016), `services/publish/connect.ts`'s OAuth flow
+      (`GET /auth/instagram/start` → Meta consent → `GET /auth/instagram/callback` → resolves
+      the linked Facebook Page + IG Business account → `instagram_connections` row). This project
+      has no session/login system at all (the existing `dev_user_id`/localStorage convention), so
+      OAuth `state` carries the initiating user id explicitly rather than reading a session —
+      documented as a simplification consistent with the rest of the project's auth posture, not
+      production-grade CSRF-state handling
+- [x] Container-based publish flow: create container → poll status → publish (async, per §9) —
+      `services/publish/publish.ts` (`requestPublish`) creates the container synchronously (fast
+      call), then `workers/publish-worker.ts` (new `publish` BullMQ queue, ADR-007's pattern)
+      polls `status_code` until `FINISHED`/`ERROR` before calling `media_publish`.
+      `StubInstagramClient.getContainerStatus` deliberately returns `IN_PROGRESS` on a
+      container's first check and `FINISHED` after — so the *test double itself* forces a real
+      caller to actually poll, not just assume instant completion. **Verified live**: connect →
+      container-create → real async poll loop through the running worker → publish → `published`
+      status with a real (stub) media id, all through real HTTP + a real Redis queue + a real
+      Postgres row, plus confirmed live in the browser (OAuth redirect round-trip → "Connected")
+- [x] Respect the 100 posts/24h cap; validate current duration/size limits against live docs
+      at build time (SRD §9 — these figures shift) — `RATE_LIMIT_WINDOW_POSTS = 100`,
+      `MAX_REELS_DURATION_SEC = 90` (today's documented figure — revisit before shipping for
+      real, per the SRD's own warning). Duration is validated against the render's *actual*
+      probed output (a new `render_jobs.duration_sec`, populated via `ffprobe` in
+      `render-worker.ts`), not an EDL-derived estimate — transitions/speed-ramps/freeze-frames
+      can all change true duration from a naive sum
+- [x] Cost/perf optimization pass on the render tier — `+faststart` was missing from every export
+      (moov atom at the end of the file meant no progressive playback until the whole file
+      downloaded — silently costing every single export perceived latency, independent of encode
+      speed); `GET /internal/metrics/queues` exposes render/publish queue depth as a horizontal-
+      autoscaling signal (the existing `RENDER_WORKER_CONCURRENCY` from Phase 2 only tunes
+      throughput *within* one process). **GPU utilization for AI-cutout jobs — not done**: the
+      Phase 2 matting pipeline runs mediapipe's CPU delegate; there's no GPU in this dev sandbox
+      to build or verify a GPU code path against, and shipping one unverified would be exactly
+      the kind of plausible-but-unvalidated change this project avoids (ADR-016)
+- [x] Expanded preset library (ADR-006) — scoped down from open-ended library growth (which the
+      SRD itself frames as ongoing content/product cadence, not an engineering task) to closing a
+      *real* gap found while doing it: `add_transition` had been a validated Operation since
+      Phase 1, but `compile.ts` never read `clip.transitions` at all — every render hard-cut
+      regardless of what the EDL said. Fixed for real (`services/render/transitions.ts`: `xfade`+
+      `acrossfade` for `fade`/`crossfade` types, falling back to a hard cut for anything else or
+      a transition that doesn't fit the adjacent clips' durations), verified against real ffmpeg
+      (caught and fixed a real concat-filter pad-ordering bug live), then two new `transition_pack`
+      presets seeded and wired through `apply.ts` so a pacing preset can reference one by id —
+      composing two presets is a config lookup, not new code, per ADR-006. `caption_style` and
+      `framing` categories remain empty — the former's actual functionality (style strings like
+      `bold_pop_on`) already works without needing its own preset rows, and the latter would need
+      new EDL mechanics (crop/zoom presets) that's out of scope for what was meant to be a
+      data-seeding task
 
 **Exit criteria:** a user can publish directly to their connected Instagram account from
 within the app, and render/AI cost per edit is tracked and within the bounds set by NFR-2.
+**Mechanism verified, real-world use blocked**: the entire pipeline works end-to-end against a
+stub Meta client (and against real Postgres/Redis/HTTP throughout) — what's missing for a real
+user to actually publish is Meta App Review approval, a business/human process flagged back in
+Phase 2 and still not submitted, not an engineering gap. Cost tracking (credits_ledger, NFR-2)
+was already in place from Phase 0/1/2's render/agent-turn/AI-cutout debits.
 
 ---
 

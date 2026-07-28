@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "dev:render-worker": "tsx watch src/workers/render-worker.ts",
+    "dev:publish-worker": "tsx watch src/workers/publish-worker.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "migrate": "tsx src/db/migrate.ts",

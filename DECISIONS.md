@@ -316,3 +316,36 @@ plain "push this effect onto the clip" — extend `apply_effect`'s reach via the
 instead. Do not implement `split_screen` by guessing a partner-clip convention; get a schema
 decision first (add an explicit second-clip reference to the `Effect` variant), the same way
 `set_pacing_curve` is waiting on a mechanical definition before it's built.
+
+---
+
+## ADR-016: Phase 4 Publishing — Interface-Injected Instagram Client, Real State Machine
+
+**Decision:** `services/publish/instagram-client.ts` follows the same pattern as
+`AgentClient`/`ReferenceMetadataClient`: an `InstagramClient` interface, a real
+`MetaGraphInstagramClient` built against Meta's documented Graph API container-publish model
+(SRD §9 — create container, poll `status_code` until `FINISHED`, then `media_publish`), and a
+`StubInstagramClient` (`STUB_INSTAGRAM_CLIENT=true`) that deliberately returns `IN_PROGRESS` on
+a container's *first* status check and `FINISHED` after that — so a caller that (bug) publishes
+on the first status check without actually polling fails against the stub the same way it would
+against the real, genuinely-async API. `workers/publish-worker.ts` polls through this exactly
+like it would the real Graph API, verified live end-to-end (connect → container → poll →
+publish) against a real running worker consuming a real BullMQ queue.
+
+**GPU utilization for AI-cutout jobs (ROADMAP.md Phase 4 task) — not changed.** The Phase 2
+matting pipeline (`services/ml/pipelines/matte.py`) runs mediapipe's CPU delegate. Real GPU
+utilization needs a different deployment (a CUDA-enabled container/host, a GPU-capable mediapipe
+delegate) that doesn't exist in this dev sandbox — there is no GPU available here to build or
+verify a GPU code path against, and shipping one unverified would be exactly the kind of
+plausible-looking-but-unvalidated change this project avoids elsewhere (see, e.g., the
+text-overlay-timing deferral in Phase 3). Flagged as a deployment-infra gap, not silently dropped.
+
+**Why:** SRD §9's container model is asynchronous by design (Meta processes the uploaded video
+before it can be published) — a client whose test double can't distinguish "processed instantly"
+from "actually waited for processing" would let a real bug (publishing an unprocessed container)
+pass every test. The same interface-injection precedent already established for the agent and
+reference-analysis clients (ADR-014's neighbor decisions) extends cleanly here.
+
+**Do not:** Make `StubInstagramClient.getContainerStatus` return `FINISHED` on the first call —
+that would silently stop testing the polling loop at all. Do not add a GPU code path for AI
+cutout without a real GPU environment to verify it against.

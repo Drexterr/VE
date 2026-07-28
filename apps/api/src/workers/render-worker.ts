@@ -9,6 +9,7 @@ import { getLatestCutoutForClip } from "../repositories/ai_cutouts.js";
 import { getMedia } from "../repositories/media.js";
 import { getRenderJob, markRenderJob } from "../repositories/render_jobs.js";
 import { compileEDL } from "../services/render/compile.js";
+import { probeDurationSec } from "../services/render/ffprobe.js";
 import { runFFmpeg } from "../services/render/ffmpeg.js";
 import { downloadToFile, uploadFile } from "../services/storage.js";
 
@@ -86,10 +87,15 @@ const worker = new Worker(
       );
       await runFFmpeg(compiled);
 
+      // SRD §9: publishing needs the output's actual playback duration to validate against
+      // Reels limits — probed from the real encoded file, not estimated from the EDL, since
+      // transitions/speed ramps/freeze frames can all change total duration from a naive sum.
+      const durationSec = await probeDurationSec(outputPath);
+
       const outputKey = `renders/${render_job_id}.mp4`;
       await uploadFile(outputKey, outputPath);
 
-      await markRenderJob(render_job_id, { status: "completed", output_key: outputKey });
+      await markRenderJob(render_job_id, { status: "completed", output_key: outputKey, duration_sec: durationSec });
 
       const elapsedMs = Date.now() - startedAt;
       const withinBudget = elapsedMs <= NFR1_LATENCY_BUDGET_MS;

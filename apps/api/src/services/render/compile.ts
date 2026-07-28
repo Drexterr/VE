@@ -5,6 +5,7 @@ import { buildVolumeEnvelopeExpr } from "./audio-mix.js";
 import { buildChromaKeyFilters } from "./chroma-key.js";
 import { averageSpeed, buildEffectFilters } from "./effects.js";
 import { buildKeyframeExpr } from "./keyframes.js";
+import { buildTransitionChain, type ClipRenderInfo } from "./transitions.js";
 
 export type CompiledRender = {
   /** storage_key -> local input index, in the order ffmpeg args reference them */
@@ -167,7 +168,7 @@ export function compileEDL(
 
   const inputKeys: string[] = [];
   const inputArgs: string[] = [];
-  const trimLabels: string[] = [];
+  const clipRenderInfos: ClipRenderInfo[] = [];
   const filters: string[] = [];
 
   videoTrack.clips.forEach((clip: Clip, i: number) => {
@@ -256,10 +257,15 @@ export function compileEDL(
       vCur = `${vLabel}_s`;
     }
 
-    trimLabels.push(`[${vCur}][${aCur}]`);
+    clipRenderInfos.push({ vLabel: vCur, aLabel: aCur, durationSec: clipDurationSec, transitionIn: clip.transitions?.in });
   });
 
-  filters.push(`${trimLabels.join("")}concat=n=${videoTrack.clips.length}:v=1:a=1[concatv][concata]`);
+  // FR-16 / ADR-016: honors each clip's transitions.in (add_transition, validated since Phase 1
+  // but never actually rendered until now — see transitions.ts's doc comment) instead of always
+  // hard-cutting between clips.
+  const { filters: transitionFilters, videoLabel: concatVideoLabel, audioLabel: concatAudioLabel } =
+    buildTransitionChain(clipRenderInfos);
+  filters.push(...transitionFilters);
 
   // Scale caption size/position proportionally so a preview (half-resolution) doesn't render
   // captions twice as large relative to the frame as a final export would.
@@ -267,7 +273,7 @@ export function compileEDL(
   const fontsize = Math.round(48 * scale);
   const bottomMargin = Math.round(200 * scale);
 
-  let finalVideoLabel = "concatv";
+  let finalVideoLabel = concatVideoLabel;
   let captionIndex = 0;
   for (const track of overlayTracks) {
     for (const clip of track.clips) {
@@ -288,7 +294,7 @@ export function compileEDL(
   // with its own volume envelope (ducking) and delayed to its start_time_sec on the timeline —
   // approximate, per the same start_time_sec-vs-sequential-concat simplification the video track
   // already documents above.
-  const audioMixLabels = ["concata"];
+  const audioMixLabels = [concatAudioLabel];
   for (const track of audioTracks) {
     for (const clip of track.clips) {
       const path = clip.media_id ? mediaPathByClipMediaId.get(clip.media_id) : undefined;
@@ -308,7 +314,7 @@ export function compileEDL(
     }
   }
 
-  let finalAudioLabel = "concata";
+  let finalAudioLabel = concatAudioLabel;
   if (audioMixLabels.length > 1) {
     filters.push(
       `${audioMixLabels.map((l) => `[${l}]`).join("")}amix=inputs=${audioMixLabels.length}:duration=first:dropout_transition=0:normalize=0[mixedaudio]`,
@@ -332,6 +338,14 @@ export function compileEDL(
     "libx264",
     "-c:a",
     "aac",
+    // NFR-6 cost/perf pass: MP4's moov atom (metadata) is written at the end of the file by
+    // default, so a player (or a share-link preview) can't start playback until the whole file
+    // has downloaded — this was silently costing every single export its perceived latency,
+    // independent of actual encode speed. +faststart moves it to the front for progressive
+    // playback, which is exactly what a Reels export (downloaded then immediately shared/played)
+    // needs.
+    "-movflags",
+    "+faststart",
     "-y",
     outputPath,
   ];

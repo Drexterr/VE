@@ -149,4 +149,43 @@ describe("route wiring — every documented endpoint actually matches its intend
     expect(res.status).toBe(200);
     expect(Array.isArray(res.body)).toBe(true);
   });
+
+  it("GET /auth/instagram/start", async () => {
+    const res = await request(app).get("/auth/instagram/start").query({ user_id: randomUUID() });
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(302); // redirects to Meta's OAuth dialog
+    expect(res.headers.location).toContain("facebook.com");
+  });
+
+  it("GET /auth/instagram/callback", async () => {
+    const res = await request(app).get("/auth/instagram/callback").query({ code: "x", state: randomUUID() });
+    expect(isExpressDefault404(res)).toBe(false);
+    // Redirects either way (success -> web app with ?instagram_connected=1, failure -> web app
+    // with ?instagram_connect_error=...) unless this environment has neither
+    // STUB_INSTAGRAM_CLIENT nor real Meta credentials configured at all, same tolerance pattern
+    // as the other external-service routes above.
+    expect([302, 500]).toContain(res.status);
+  });
+
+  it("POST /projects/:projectId/renders/:renderId/publish", async () => {
+    const { projectId } = await seedUserAndProject();
+    const res = await request(app).post(`/projects/${projectId}/renders/${randomUUID()}/publish`).send({});
+    expect(isExpressDefault404(res)).toBe(false);
+    expect([409, 422, 500]).toContain(res.status); // not connected, or no credentials configured
+  });
+
+  it("GET /publish-jobs/:id", async () => {
+    const res = await request(app).get(`/publish-jobs/${randomUUID()}`);
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual({ error: "not found" });
+  });
+
+  it("GET /internal/metrics/queues", async () => {
+    const res = await request(app).get("/internal/metrics/queues");
+    expect(isExpressDefault404(res)).toBe(false);
+    expect(res.status).toBe(200);
+    expect(res.body).toHaveProperty("render");
+    expect(res.body).toHaveProperty("publish");
+  });
 });
