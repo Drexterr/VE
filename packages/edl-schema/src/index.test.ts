@@ -101,6 +101,17 @@ describe("applyOperation", () => {
     expect(clip.out_point_sec).toBe(baseClip.out_point_sec);
   });
 
+  it("apply_effect pushes any effect variant onto the clip's effects array", () => {
+    let edl = edlWithTrack();
+    edl = applyOperation(edl, { tool: "add_clip_to_timeline", track_id: "track-1", clip: baseClip });
+    edl = applyOperation(edl, { tool: "apply_effect", clip_id: "clip-1", effect: { type: "blur", amount: 0.4 } });
+    edl = applyOperation(edl, { tool: "apply_effect", clip_id: "clip-1", effect: { type: "vignette", amount: 0.6 } });
+    expect(edl.tracks[0].clips[0].effects).toEqual([
+      { type: "blur", amount: 0.4 },
+      { type: "vignette", amount: 0.6 },
+    ]);
+  });
+
   it("add_audio_track pushes a clip carrying a volume_envelope onto the target track", () => {
     const edl = emptyEDL();
     edl.tracks.push({ id: "audio-1", kind: "audio", clips: [] });

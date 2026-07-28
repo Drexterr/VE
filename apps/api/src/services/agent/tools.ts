@@ -25,6 +25,8 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
   apply_ai_background_removal:
     "Apply AI-based background removal (segmentation) to a clip that has no literal green screen. This is a separately-costed operation from apply_chroma_key — only use it when the user's footage genuinely has no keyable background.",
   apply_speed_ramp: "Apply a variable-speed ramp to a clip (e.g. slow-mo into a fast punch-in).",
+  apply_effect:
+    "Add a visual effect to a clip: freeze_frame (hold a moment), blur, vignette, split_screen, drop_shadow (text/caption clips only), or duotone (two-color grade). For a color grade preset by name, use apply_color_grade instead; for chroma key, use apply_chroma_key.",
   add_keyframe: "Add a single animation keyframe (position/scale/rotation/opacity) to a clip at a given time.",
   track_subject: "Lock a clip's zoom/crop target to a previously detected face or object track so it follows the subject.",
 };

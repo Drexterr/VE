@@ -12,3 +12,7 @@ _client = boto3.client(
 
 def download_to_file(key: str, dest_path: str) -> None:
     _client.download_file(config.s3_bucket, key, dest_path)
+
+
+def upload_file(local_path: str, key: str) -> None:
+    _client.upload_file(local_path, config.s3_bucket, key)

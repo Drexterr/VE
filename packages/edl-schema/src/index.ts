@@ -127,6 +127,12 @@ export const OperationSchema = z.discriminatedUnion("tool", [
   z.object({ tool: z.literal("apply_chroma_key"), clip_id: z.string(), settings: ChromaKeySettingsSchema }),
   z.object({ tool: z.literal("apply_ai_background_removal"), clip_id: z.string(), settings: AICutoutSettingsSchema }),
   z.object({ tool: z.literal("apply_speed_ramp"), clip_id: z.string(), curve: z.array(z.object({ time_sec: z.number(), speed: z.number().positive() })) }),
+  // Phase 2 (ROADMAP.md "full effect stack"): freeze_frame/blur/vignette/split_screen/
+  // drop_shadow/duotone all render (apps/api/src/services/render/effects.ts) but, unlike lut
+  // (apply_color_grade) and speed_ramp (apply_speed_ramp above), had no Operation that could add
+  // them to a clip at all — the compiler support was unreachable through any validated tool call
+  // (ADR-001). This is the generic add-any-effect operation that closes that gap.
+  z.object({ tool: z.literal("apply_effect"), clip_id: z.string(), effect: EffectSchema }),
   z.object({ tool: z.literal("add_keyframe"), clip_id: z.string(), keyframe: KeyframeSchema }),
   z.object({ tool: z.literal("track_subject"), clip_id: z.string(), ref: SubjectTrackRefSchema }),
 ]);
@@ -216,6 +222,11 @@ export function applyOperation(edl: EDL, op: Operation): EDL {
     case "apply_speed_ramp": {
       const { clip } = findClip(next, op.clip_id);
       clip.effects.push({ type: "speed_ramp", curve: op.curve });
+      break;
+    }
+    case "apply_effect": {
+      const { clip } = findClip(next, op.clip_id);
+      clip.effects.push(op.effect);
       break;
     }
     case "add_keyframe": {

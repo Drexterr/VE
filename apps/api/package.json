@@ -10,6 +10,7 @@
     "start": "node dist/server.js",
     "migrate": "tsx src/db/migrate.ts",
     "seed:dev-user": "tsx src/db/seed-dev-user.ts",
+    "load-test:renders": "tsx src/scripts/load-test-renders.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },

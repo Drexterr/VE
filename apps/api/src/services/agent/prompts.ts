@@ -1,4 +1,5 @@
 import type { EDL } from "@reels/edl-schema";
+import type { OperationLogEntry } from "../../repositories/edl.js";
 import type { MediaAnalysisRow } from "../../repositories/media_analysis.js";
 import type { MediaRow } from "../../repositories/media.js";
 
@@ -25,6 +26,13 @@ export function buildSystemPrompt(): string {
     "",
     "When you are satisfied the timeline fulfills the user's request, stop calling tools and",
     "briefly summarize what you did in plain text.",
+    "",
+    "This may be a follow-up request on a project you (or the user, manually) already edited —",
+    "check 'Recent edit history' below before rebuilding anything from scratch. If the user says",
+    "something like 'make the intro faster' or 'swap the music', find the relevant existing",
+    "clip(s) from that history and the current EDL and issue incremental tool calls against them",
+    "(trim_clip, move_clip, apply_speed_ramp, remove_clip + add_clip_to_timeline, etc.) instead of",
+    "re-building the whole timeline.",
   ].join("\n");
 }
 
@@ -33,6 +41,7 @@ export function buildUserPrompt(params: {
   media: MediaRow[];
   analysisByMediaId: Map<string, MediaAnalysisRow>;
   currentEDL: EDL;
+  recentOperations?: OperationLogEntry[];
 }): string {
   const mediaSummaries = params.media.map((m) => {
     const analysis = params.analysisByMediaId.get(m.id);
@@ -55,11 +64,23 @@ export function buildUserPrompt(params: {
     ].join("\n");
   });
 
+  const history = params.recentOperations ?? [];
+  // Oldest-first for readability — the repository fetches newest-first so the LIMIT catches the
+  // most *recent* history, but a human (and the model) reads a timeline of "what happened" better
+  // in chronological order.
+  const historyLines = [...history]
+    .reverse()
+    .map((op) => `[${op.actor}] ${op.tool}(${JSON.stringify(op.args)})${op.reasoning ? ` — ${op.reasoning}` : ""}`);
+
   return [
     `User request: ${params.prompt}`,
     "",
     "Available source media (this project's uploaded, analyzed footage):",
     mediaSummaries.join("\n---\n") || "(no media uploaded yet)",
+    "",
+    "Recent edit history for this project, oldest first (empty if this is the first edit — use",
+    "this to understand what already exists on the timeline and why, for follow-up requests):",
+    historyLines.join("\n") || "(no prior edits)",
     "",
     "Current EDL state (empty tracks if this is the first edit):",
     JSON.stringify(params.currentEDL),

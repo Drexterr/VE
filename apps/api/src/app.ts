@@ -1,6 +1,7 @@
 import cors from "cors";
 import express from "express";
 import { agentRouter } from "./routes/agent.js";
+import { aiCutoutRouter, cutoutCallbackRouter } from "./routes/ai-cutout.js";
 import { analysisRouter } from "./routes/analysis.js";
 import { edlRouter } from "./routes/edl.js";
 import { mediaRouter } from "./routes/media.js";
@@ -20,6 +21,8 @@ export function createApp() {
   app.use("/media", analysisRouter); // mounts POST /media/:mediaId/analysis + /failed (ML sidecar callback)
   app.use("/projects", edlRouter); // mounts GET/PATCH /projects/:projectId/edl
   app.use("/projects", agentRouter); // mounts POST /projects/:projectId/edits
+  app.use("/projects", aiCutoutRouter); // mounts POST/GET /projects/:projectId/clips/:clipId/ai-cutout
+  app.use("/internal/cutouts", cutoutCallbackRouter); // ML sidecar callback
   app.use("/", rendersRouter); // mounts POST /projects/:projectId/renders + GET /renders/:id
   app.use("/presets", presetsRouter);
 

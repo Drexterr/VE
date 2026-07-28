@@ -27,3 +27,19 @@ export const INGEST_QUEUE_KEY = "reels:ingest:queue";
 export async function enqueueIngestJob(payload: { media_id: string; storage_key: string }): Promise<void> {
   await rawRedis.lpush(INGEST_QUEUE_KEY, JSON.stringify(payload));
 }
+
+// FR-15 / ADR-009: AI cutout matting also crosses the TS/Python boundary (the ML sidecar owns
+// the mediapipe segmentation model, per ADR-004), so it's a plain Redis list like `ingest`, not
+// BullMQ.
+export const CUTOUT_QUEUE_KEY = "reels:cutout:queue";
+
+export async function enqueueCutoutJob(payload: {
+  cutout_id: string;
+  storage_key: string;
+  in_point_sec: number;
+  out_point_sec: number;
+  background_source: "transparent" | "color" | "media";
+  background_value?: string;
+}): Promise<void> {
+  await rawRedis.lpush(CUTOUT_QUEUE_KEY, JSON.stringify(payload));
+}

@@ -28,6 +28,14 @@ export type AgentEditResult = {
   summary: string | null;
 };
 
+export type AiCutout = {
+  id: string;
+  clip_id: string;
+  status: "pending" | "ready" | "failed";
+  matte_key: string | null;
+  error_msg: string | null;
+};
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_URL}${path}`, {
     ...init,
@@ -95,4 +103,19 @@ export const api = {
     const res = await fetch(uploadUrl, { method: "PUT", body: file });
     if (!res.ok) throw new Error(`upload failed: ${res.status}`);
   },
+
+  // FR-15 / ADR-009: a dedicated (paid, async) path — not a generic Operation — see
+  // apps/api/src/services/ai-cutout/request.ts.
+  requestAiCutout: (
+    projectId: string,
+    clipId: string,
+    settings: { background_source: "transparent" | "color" | "media"; background_value?: string },
+  ) =>
+    request<{ edl: EDL; edlVersionId: string; cutout: AiCutout }>(`/projects/${projectId}/clips/${clipId}/ai-cutout`, {
+      method: "POST",
+      body: JSON.stringify({ settings, actor: "user" }),
+    }),
+
+  getAiCutoutStatus: (projectId: string, clipId: string) =>
+    request<AiCutout | null>(`/projects/${projectId}/clips/${clipId}/ai-cutout`),
 };

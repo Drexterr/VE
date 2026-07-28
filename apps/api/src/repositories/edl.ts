@@ -37,6 +37,29 @@ export async function getEDLVersionForProject(projectId: string, versionId: stri
   return rows[0] ?? null;
 }
 
+export type OperationLogEntry = {
+  actor: "agent" | "user";
+  tool: string;
+  args: unknown;
+  reasoning: string | null;
+  created_at: string;
+};
+
+// FR-11: follow-up refinement ("make the intro faster") needs the agent to know what it (or the
+// user) already did and why, not just the resulting EDL state — the EDL alone doesn't say which
+// clip is "the intro" or why a cut landed where it did. Most-recent-first, capped by the caller.
+export async function listRecentOperations(projectId: string, limit: number): Promise<OperationLogEntry[]> {
+  const { rows } = await pool.query<OperationLogEntry>(
+    `SELECT actor, tool, args, reasoning, created_at
+     FROM edl_operations
+     WHERE project_id = $1
+     ORDER BY created_at DESC
+     LIMIT $2`,
+    [projectId, limit],
+  );
+  return rows;
+}
+
 /**
  * Commits a new EDL version + its operation log entry, and repoints the project's current
  * version pointer — all in one transaction. See DECISIONS.md ADR-001/ADR-005: a rejected/invalid

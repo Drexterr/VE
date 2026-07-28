@@ -235,7 +235,12 @@ export default function Home() {
             <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
               <h2 className="mb-2 font-medium">Timeline</h2>
               {edl ? (
-                <Timeline edl={edl} onOperation={handleTimelineOperation} />
+                <Timeline
+                  projectId={project.id}
+                  edl={edl}
+                  onOperation={handleTimelineOperation}
+                  onEdlReplaced={() => api.getEDL(project.id).then(setEdl).catch(() => {})}
+                />
               ) : (
                 <p className="text-sm text-zinc-500">Loading…</p>
               )}

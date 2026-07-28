@@ -59,6 +59,23 @@ class InfiniteAgentClient implements AgentClient {
   }
 }
 
+/** Runs a fixed script but also records the initial user-prompt text it was called with each turn. */
+class RecordingAgentClient implements AgentClient {
+  turnIndex = 0;
+  seenPrompts: string[] = [];
+  constructor(private script: AgentTurnResult[]) {}
+
+  async planTurn(_systemPrompt: string, messages: AgentMessage[]): Promise<AgentTurnResult> {
+    if (this.turnIndex === 0) {
+      const first = messages[0]?.content as Array<{ type: string; text: string }>;
+      this.seenPrompts.push(first[0]?.text ?? "");
+    }
+    const result = this.script[this.turnIndex] ?? { toolCalls: [], reasoningText: null, stopReason: "end_turn" };
+    this.turnIndex++;
+    return result;
+  }
+}
+
 describe("runAgentEdit", () => {
   afterAll(async () => {
     await pool.end();
@@ -135,6 +152,28 @@ describe("runAgentEdit", () => {
 
     const { rows } = await pool.query("SELECT credits_balance FROM users WHERE id = $1", [userId]);
     expect(rows[0].credits_balance).toBe(1000 - MAX_AGENT_TURNS); // 1 credit/turn, exactly MAX_AGENT_TURNS turns
+  });
+
+  it("surfaces prior operation reasoning in a follow-up turn's prompt (FR-11 incremental refinement)", async () => {
+    const userId = await seedUser(100);
+    const project = await createProjectWithDefaultTimeline(userId, "agent-test-followup");
+
+    const firstEditScript: AgentTurnResult[] = [
+      { toolCalls: [textOverlayCall("call-1", "hook line")], reasoningText: "adding a punchy hook for the intro", stopReason: "tool_use" },
+      { toolCalls: [], reasoningText: "done", stopReason: "end_turn" },
+    ];
+    await runAgentEdit({
+      projectId: project.id,
+      userId,
+      prompt: "add a hook caption",
+      client: new ScriptedAgentClient(firstEditScript),
+    });
+
+    const followUp = new RecordingAgentClient([{ toolCalls: [], reasoningText: "no change needed", stopReason: "end_turn" }]);
+    await runAgentEdit({ projectId: project.id, userId, prompt: "make the intro faster", client: followUp });
+
+    expect(followUp.seenPrompts[0]).toContain("adding a punchy hook for the intro");
+    expect(followUp.seenPrompts[0]).toContain("add_text_overlay");
   });
 
   it("checks and debits credit before calling the model, rejecting before any tool call on insufficient balance", async () => {

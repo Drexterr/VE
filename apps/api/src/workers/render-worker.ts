@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { config } from "../config/index.js";
 import { pool } from "../db/pool.js";
+import { getLatestCutoutForClip } from "../repositories/ai_cutouts.js";
 import { getMedia } from "../repositories/media.js";
 import { getRenderJob, markRenderJob } from "../repositories/render_jobs.js";
 import { compileEDL } from "../services/render/compile.js";
@@ -40,8 +41,12 @@ const worker = new Worker(
       const tmpDir = mkdtempSync(join(tmpdir(), "reels-render-"));
       const mediaPathByClipMediaId = new Map<string, string>();
 
+      // Video track clips AND additional audio tracks (add_audio_track, Phase 2 mixing/ducking)
+      // both need their source media downloaded locally before compileEDL can reference them.
       const videoTrack = edl.tracks.find((t) => t.kind === "video");
-      for (const clip of videoTrack?.clips ?? []) {
+      const audioTracks = edl.tracks.filter((t) => t.kind === "audio");
+      const clipsNeedingMedia = [...(videoTrack?.clips ?? []), ...audioTracks.flatMap((t) => t.clips)];
+      for (const clip of clipsNeedingMedia) {
         if (!clip.media_id || mediaPathByClipMediaId.has(clip.media_id)) continue;
         const media = await getMedia(clip.media_id);
         if (!media) throw new Error(`media not found: ${clip.media_id}`);
@@ -55,8 +60,30 @@ const worker = new Worker(
         renderJob.export_settings !== null &&
         (renderJob.export_settings as { preview?: boolean }).preview === true;
 
+      // FR-15: any clip with apply_ai_background_removal settings needs its completed matte
+      // (services/ml/pipelines/matte.py's output, ADR-009) downloaded locally too — render fails
+      // loudly (compileEDL throws) rather than silently rendering the un-matted original if the
+      // matte isn't ready yet.
+      const mattePathByClipId = new Map<string, string>();
+      for (const clip of videoTrack?.clips ?? []) {
+        if (!clip.ai_cutout) continue;
+        const cutout = await getLatestCutoutForClip(clip.id);
+        if (cutout?.status === "ready" && cutout.matte_key) {
+          const localMattePath = join(tmpDir, `matte-${clip.id}.webm`);
+          await downloadToFile(cutout.matte_key, localMattePath);
+          mattePathByClipId.set(clip.id, localMattePath);
+        }
+      }
+
       const outputPath = join(tmpDir, "output.mp4");
-      const compiled = compileEDL(edl, mediaPathByClipMediaId, outputPath, tmpDir, isPreview ? "preview" : "final");
+      const compiled = compileEDL(
+        edl,
+        mediaPathByClipMediaId,
+        outputPath,
+        tmpDir,
+        isPreview ? "preview" : "final",
+        mattePathByClipId,
+      );
       await runFFmpeg(compiled);
 
       const outputKey = `renders/${render_job_id}.mp4`;
@@ -76,11 +103,11 @@ const worker = new Worker(
       throw err;
     }
   },
-  { connection },
+  { connection, concurrency: config.renderWorkerConcurrency },
 );
 
 worker.on("failed", (job, err) => {
   console.error(`render job ${job?.id} failed:`, err);
 });
 
-console.log("render worker started");
+console.log(`render worker started (concurrency=${config.renderWorkerConcurrency})`);

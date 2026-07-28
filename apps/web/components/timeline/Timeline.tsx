@@ -2,6 +2,7 @@
 
 import type { Clip, EDL, Operation, Track } from "@reels/edl-schema";
 import { useEffect, useRef, useState } from "react";
+import { ClipInspector } from "./ClipInspector";
 import { clipDurationSec, computeMove, computeTrimLeft, computeTrimRight, secondsToPixels } from "./geometry";
 
 const PX_PER_SEC = 60;
@@ -18,11 +19,15 @@ type DragMode = "move" | "trim-left" | "trim-right";
 type DragState = { clipId: string; mode: DragMode; startX: number; deltaX: number };
 
 export function Timeline({
+  projectId,
   edl,
   onOperation,
+  onEdlReplaced,
 }: {
+  projectId: string;
   edl: EDL;
   onOperation: (op: Operation) => Promise<void>;
+  onEdlReplaced: () => void;
 }) {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [playheadSec, setPlayheadSec] = useState(0);
@@ -32,6 +37,7 @@ export function Timeline({
 
   const allClips = edl.tracks.flatMap((t) => t.clips);
   const totalDurationSec = Math.max(15, ...allClips.map((c) => c.start_time_sec + clipDurationSec(c)), 0);
+  const selectedClip = allClips.find((c) => c.id === selectedClipId) ?? null;
 
   useEffect(() => {
     dragRef.current = drag;
@@ -225,6 +231,16 @@ export function Timeline({
         Drag a clip to move it, drag its edges to trim, click to select. Click the ruler to set the playhead, then
         Split. Waveform display and ripple/roll trim modes aren&apos;t implemented yet (see ROADMAP.md).
       </p>
+
+      {selectedClip && (
+        <ClipInspector
+          projectId={projectId}
+          clip={selectedClip}
+          playheadSec={playheadSec}
+          onOperation={onOperation}
+          onCutoutRequested={onEdlReplaced}
+        />
+      )}
     </div>
   );
 }

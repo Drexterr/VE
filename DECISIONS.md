@@ -255,3 +255,39 @@ variant in `packages/edl-schema`, and the agent's tool set picks it up automatic
 **Do not:** Hand-write or hand-maintain a parallel tool-definition object for the agent. If a
 tool needs a better description than its field names alone convey, add it to
 `tools.ts`'s `TOOL_DESCRIPTIONS` map — don't fork the schema to do it.
+
+---
+
+## ADR-015: Phase 2 Render Compositing — Canvas Layering, Background Defaults, and `apply_effect`
+
+**Decision:** Three related choices made while wiring up Phase 2's effect stack
+(`services/render/compile.ts`, `effects.ts`, `chroma-key.ts`, `keyframes.ts`):
+
+1. Any clip that needs to *not* fill the whole frame (a chroma-keyed clip, a keyframed/animated
+   clip, an AI-cutout-matted clip) is composited onto a solid-color canvas via ffmpeg's `overlay`,
+   not left to whatever the frame's untouched pixels happen to be. `ChromaKeySettings` has no
+   background field (unlike `AICutoutSettings`, which has `background_source`/`background_value`)
+   — the compiler defaults an un-specified chroma-key background to black, documented at the call
+   site, rather than leaving it undefined behavior.
+2. `apply_effect(clip_id, effect: Effect)` is a new, generic Operation. Before this, `freeze_frame`
+   /`blur`/`vignette`/`split_screen`/`drop_shadow`/`duotone` existed in the `Effect` union and
+   compiled to real filters, but **no Operation could ever add one to a clip** — only `lut`
+   (via `apply_color_grade`) and `speed_ramp` (via `apply_speed_ramp`) had dedicated tools. That
+   made the Phase 2 compiler work unreachable through any validated tool call (ADR-001). One
+   generic operation, rather than one new operation per remaining effect type, mirrors how
+   `Effect` is already a single discriminated union in the schema.
+3. `split_screen` compiles to nothing (see `effects.ts`'s doc comment) — the schema names a
+   `layout` but never a *second clip* to composite against, and inventing that pairing wasn't
+   grounded in the SRD. Same reasoning, same call, as Phase 1's `set_pacing_curve` deferral.
+
+**Why:** SRD §7's tool set and `Effect`'s shape were both written ahead of the render compiler
+that consumes them (Phase 0/1 laid the schema groundwork; Phase 2 made it actually render) — the
+schema alone doesn't specify compositing semantics like "what's behind a keyed-out pixel," and
+that gap has to be resolved somewhere. Documenting it as an explicit compiler-level default (here)
+was preferred over quietly picking different undocumented behavior per effect.
+
+**Do not:** Add a new single-purpose Operation for a future `Effect` variant if the addition is a
+plain "push this effect onto the clip" — extend `apply_effect`'s reach via the `Effect` union
+instead. Do not implement `split_screen` by guessing a partner-clip convention; get a schema
+decision first (add an explicit second-clip reference to the `Effect` variant), the same way
+`set_pacing_curve` is waiting on a mechanical definition before it's built.

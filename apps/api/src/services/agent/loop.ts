@@ -1,12 +1,13 @@
 import { emptyEDL, type EDL } from "@reels/edl-schema";
 import { pool } from "../../db/pool.js";
-import { getCurrentEDL } from "../../repositories/edl.js";
+import { getCurrentEDL, listRecentOperations } from "../../repositories/edl.js";
 import { listMediaForProject } from "../../repositories/media.js";
 import { getMediaAnalysis, type MediaAnalysisRow } from "../../repositories/media_analysis.js";
 import { performOperation } from "../edl/mutate.js";
 import { AGENT_TURN_COST_CREDITS, debitCredits, InsufficientCreditsError } from "../credits.js";
 import { createAgentClient, type AgentClient, type AgentMessage } from "./client.js";
 import { expandCompoundTool, isCompoundTool } from "./compound-tools.js";
+import { requestAiCutout } from "../ai-cutout/request.js";
 import { buildSystemPrompt, buildUserPrompt } from "./prompts.js";
 import { toRawOperation } from "./tools.js";
 
@@ -16,6 +17,10 @@ export { InsufficientCreditsError };
 // must not burn unbounded credits. Each turn debits AGENT_TURN_COST_CREDITS regardless of how
 // many tool calls it makes, so this also bounds worst-case cost per edit request.
 export const MAX_AGENT_TURNS = 8;
+
+// FR-11: how far back the follow-up refinement loop looks for "what happened and why" context.
+// Bounded so a long-lived project's prompt doesn't grow unbounded turn over turn.
+const RECENT_OPERATIONS_HISTORY_LIMIT = 20;
 
 export type AppliedOperation = { tool: string; args: unknown; reasoning: string | null };
 
@@ -53,9 +58,16 @@ export async function runAgentEdit(params: {
   const current = await getCurrentEDL(params.projectId);
   let edl: EDL = current?.edl ?? emptyEDL();
   let edlVersionId: string | null = current?.id ?? null;
+  const recentOperations = await listRecentOperations(params.projectId, RECENT_OPERATIONS_HISTORY_LIMIT);
 
   const systemPrompt = buildSystemPrompt();
-  const userPromptText = buildUserPrompt({ prompt: params.prompt, media, analysisByMediaId, currentEDL: edl });
+  const userPromptText = buildUserPrompt({
+    prompt: params.prompt,
+    media,
+    analysisByMediaId,
+    currentEDL: edl,
+    recentOperations,
+  });
 
   const messages: AgentMessage[] = [{ role: "user", content: [{ type: "text", text: userPromptText }] }];
   const appliedOperations: AppliedOperation[] = [];
@@ -93,6 +105,26 @@ export async function runAgentEdit(params: {
           }
           appliedOperations.push({ tool: call.name, args: call.input, reasoning: result.reasoningText });
           toolResults.push({ type: "tool_result", tool_use_id: call.id, content: `applied (${expanded.length} clip(s))` });
+        } else if (call.name === "apply_ai_background_removal") {
+          // ADR-009: this one operation has paid, async side effects (credit debit + a queued
+          // ML matting job) a plain performOperation call doesn't have — requestAiCutout wraps
+          // performOperation with those, rather than duplicating the mutation logic here.
+          const input = call.input as { clip_id?: string; settings?: unknown };
+          const result_ = await requestAiCutout({
+            projectId: params.projectId,
+            clipId: input.clip_id ?? "",
+            settings: input.settings,
+            actor: "agent",
+            reasoning: result.reasoningText ?? undefined,
+          });
+          edl = result_.edl;
+          edlVersionId = result_.edlVersionId;
+          appliedOperations.push({ tool: call.name, args: call.input, reasoning: result.reasoningText });
+          toolResults.push({
+            type: "tool_result",
+            tool_use_id: call.id,
+            content: `applied — AI cutout queued (cutout_id: ${result_.cutout.id}, matting runs async)`,
+          });
         } else {
           const applied = await performOperation({
             projectId: params.projectId,

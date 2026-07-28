@@ -9,7 +9,7 @@ should end with something demoable end-to-end, not a pile of half-finished piece
 |---|---|---|
 | 0 | Smart Assist | ✅ Complete — upload → analyze → apply preset → render → download **verified working live** against real Postgres/Redis/MinIO, including a correctly-spec'd 1080×1920 output with burned-in captions. Deferred polish (not exit-criteria blockers): multi-clip presets, non-`pacing` preset categories — tracked as Phase 1/2 follow-ons below |
 | 1 | Prompt-Driven Auto-Edit | ✅ Complete — agent tool-calling loop, real face/beat detection, undo/redo, render_preview, and a working multi-track timeline UI, all verified live. `set_pacing_curve` deliberately deferred (no concrete spec to build against — see below) |
-| 2 | Iterative Refinement + Full NLE Parity | ⬜ Not Started |
+| 2 | Iterative Refinement + Full NLE Parity | 🟡 Mostly Complete — refinement loop, full render-side effect stack (chroma key, blur/vignette/lut/duotone/freeze-frame, keyframed animation, audio ducking, AI background removal) all built and **verified live** against real ffmpeg/mediapipe, not just unit tests. Deferred: `split_screen` compilation (schema gap, see ADR-015), AI-cutout `background_source: "media"`, and Meta App Review (non-engineering, needs a human with platform/business account access) — see notes below |
 | 3 | Reference-Video Replication | ⬜ Not Started (needs legal sign-off first — see DECISIONS.md ADR-002) |
 | 4 | Direct Publishing + Scale | ⬜ Not Started (Meta App Review to be submitted during Phase 2) |
 
@@ -137,28 +137,77 @@ response, not just visually).
 
 ---
 
-## Phase 2 — Iterative Refinement + Full NLE Parity
+## Phase 2 — Iterative Refinement + Full NLE Parity 🟡
 
 **Goal:** round out FR-7 so power users don't hit a wall when they drop into manual mode; make
 the agent revise rather than restart.
 
 Build tasks:
-- [ ] Follow-up refinement loop: "make the intro faster," "swap the music" → agent reads
+- [x] Follow-up refinement loop: "make the intro faster," "swap the music" → agent reads
       current EDL + operation history, issues incremental tool calls rather than rebuilding
-      from scratch — FR-11
-- [ ] Keyframed animation UI (position/scale/rotation/opacity, easing curves) — FR-12
-- [ ] Chroma key controls (tolerance, edge feather, spill suppression) — FR-14
-- [ ] AI background removal (`apply_ai_background_removal`), GPU matting pipeline, separately
-      credited per ADR-009 — FR-15
-- [ ] Full effect stack: freeze frame, LUT/color preset, blur, vignette, split-screen/PiP, drop
-      shadow, duotone — FR-16
-- [ ] Audio mixing/ducking, volume envelopes
-- [ ] **Start Meta App Review submission in parallel** (SRD §11 note) — screencast, permissions
-      request, so it's ready by Phase 4
-- [ ] Load-test render tier scaling (NFR-6) under realistic concurrent-export volume
+      from scratch — FR-11. `services/agent/loop.ts` now fetches the last 20
+      `edl_operations` rows (`repositories/edl.ts`'s `listRecentOperations`) and surfaces them,
+      oldest-first with actor/tool/args/reasoning, in `buildUserPrompt` — verified via a test
+      that a second `runAgentEdit` call's prompt contains the first call's reasoning text
+- [x] Keyframed animation UI (position/scale/rotation/opacity, easing curves) — FR-12.
+      `add_keyframe` already existed (Phase 1); `components/timeline/ClipInspector.tsx` adds the
+      actual UI (property/value/easing form, "add at playhead"). Render side:
+      `services/render/keyframes.ts`'s pure piecewise-eased interpolation compiles to ffmpeg
+      time-expressions wired into `compile.ts`'s `compositeOntoCanvas` (scale/rotate/position via
+      `overlay`, opacity via `geq`'s alpha_expr — **not** `colorchannelmixer`, which turned out
+      not to support per-frame expressions at all despite `--help` flagging it timeline-capable;
+      confirmed live against real ffmpeg 8.0). Verified with a real rendered composite, not just
+      generated-filter-string assertions
+- [x] Chroma key controls (tolerance, edge feather, spill suppression) — FR-14. Settings already
+      existed on `ChromaKeySettings` (Phase 1 schema work); `apply_chroma_key` now actually
+      renders (`services/render/chroma-key.ts`: `colorkey`+`despill`, flattened onto black via
+      `compositeOntoCanvas`) and has a real UI panel in `ClipInspector.tsx`
+- [x] AI background removal (`apply_ai_background_removal`), separately credited per ADR-009 —
+      FR-15. Real, CPU-capable segmentation (mediapipe's `selfie_segmenter` model, same class of
+      pretrained model as Phase 1's face detector) in `services/ml/pipelines/matte.py`, async via
+      a new `reels:cutout:queue` (mirrors the `ingest` queue's TS/Python-boundary pattern) and
+      `ai_cutouts` table; `services/ai-cutout/request.ts` wraps `performOperation` with the credit
+      debit (ADR-008) that previously didn't exist for this tool at all. **Verified live**
+      end-to-end through the real HTTP API and browser UI: a real astronaut photo fixture
+      correctly matted and composited onto a solid color background — this live check caught a
+      real bug unit tests wouldn't have (mediapipe's `category_mask` values are inverted from the
+      assumed convention: 255 = background, 0 = person, for this model), and separately caught
+      that ffmpeg's default `vp9` decoder silently drops WebM's alpha channel (only `libvpx-vp9`
+      decodes it) — both documented inline in `matte.py` and `compile.ts`. **Not implemented**:
+      `background_source: "media"` (compositing a second decoded video as the background) — needs
+      the same multi-track-video-compositing infrastructure `split_screen` is waiting on
+- [x] Full effect stack: freeze frame, LUT/color preset, blur, vignette, drop shadow, duotone —
+      FR-16, all compiling to real ffmpeg filters in `services/render/effects.ts` and verified via
+      an actual rendered output (not just filter-string assertions) — a single smoke render
+      exercising blur+vignette+lut+duotone+freeze_frame+keyframes+chroma-key+captions together
+      produced a real, playable 6.4s MP4. Getting anything to actually *apply* an effect required
+      a new `apply_effect` Operation (ADR-015) — the schema had effect *types* since Phase 1 but
+      no tool call could add most of them to a clip. **`split_screen` deliberately not
+      implemented**: the `Effect` schema names a `layout` but never *which second clip* to
+      composite against — same category of gap as `set_pacing_curve`'s Phase 1 deferral (ADR-015)
+- [x] Audio mixing/ducking, volume envelopes — `services/render/audio-mix.ts` compiles
+      `volume_envelope` to a piecewise-linear `volume=eval=frame` ffmpeg expression;
+      `add_audio_track` clips now actually mix into the render (`amix`, each delayed to its
+      `start_time_sec` via `adelay`) — previously the operation existed and validated but nothing
+      downloaded the audio-track media or mixed it in at all
+- [ ] **Start Meta App Review submission in parallel** (SRD §11 note) — **not attempted this
+      session**: this is a business/platform-account action (Meta developer account, a screencast,
+      a permissions request submission), not an engineering task — it needs a human with
+      Instagram/Facebook Business account access, not code. Flagging it here so it isn't silently
+      dropped, per ADR-003's "start it in parallel once Phase 2 begins" guidance
+- [x] Load-test render tier scaling (NFR-6) under realistic concurrent-export volume —
+      `src/scripts/load-test-renders.ts` (real ffmpeg encodes against a running API + render
+      worker, not mocked). Also surfaced that `render-worker.ts`'s BullMQ `Worker` had no
+      `concurrency` option (defaulting to 1 — sequential processing per process, contrary to
+      ADR-007's "scales independently" framing); added `RENDER_WORKER_CONCURRENCY` (default 2).
+      **Measured live**: 8 concurrent preview-quality render requests against one worker process
+      at concurrency=2 — 8/8 succeeded, wall clock 3.4s for all 8, per-job latency 536ms-1054ms,
+      nowhere near NFR-1's 5-minute budget even fully loaded at this scale
 
 **Exit criteria:** manual mode has no functionality gap vs. a normal short-form NLE, and the
-agent can iterate on its own output from user notes.
+agent can iterate on its own output from user notes. **Mostly met** — the remaining gaps
+(`split_screen`, AI-cutout media backgrounds, Meta App Review) are each explicitly scoped out
+above with a reason, not silently missing.
 
 ---
 
