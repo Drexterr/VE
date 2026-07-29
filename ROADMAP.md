@@ -11,7 +11,17 @@ should end with something demoable end-to-end, not a pile of half-finished piece
 | 1 | Prompt-Driven Auto-Edit | ✅ Complete — agent tool-calling loop, real face/beat detection, undo/redo, render_preview, and a working multi-track timeline UI, all verified live. `set_pacing_curve` deliberately deferred (no concrete spec to build against — see below) |
 | 2 | Iterative Refinement + Full NLE Parity | 🟡 Mostly Complete — refinement loop, full render-side effect stack (chroma key, blur/vignette/lut/duotone/freeze-frame, keyframed animation, audio ducking, AI background removal) all built and **verified live** against real ffmpeg/mediapipe, not just unit tests. Deferred: `split_screen` compilation (schema gap, see ADR-015), AI-cutout `background_source: "media"`, and Meta App Review (non-engineering, needs a human with platform/business account access) — see notes below |
 | 3 | Reference-Video Replication | 🟡 Engineering complete, verified live — legal sign-off given 2026-07-28 (see ADR-002 addendum). Transition-type classification and text-overlay timing not implemented (documented gaps); real-world usefulness is bounded by Instagram's oEmbed API not exposing raw media URLs for arbitrary posts (a platform-access limit, not a code gap); formal legal review of the shipped extraction boundary still needs an actual lawyer, not an engineer |
-| 4 | Direct Publishing + Scale | 🟡 Engineering complete, verified live against a stub Meta client — the container-create/poll/publish state machine, OAuth connect flow, rate limiting, and duration validation all work end-to-end. **Real publishing is still blocked on Meta App Review** (flagged non-engineering back in Phase 2, still not submitted — needs a human with Business account access). Also found and fixed a real, previously-invisible bug while building this: `add_transition` validated and "applied" since Phase 1 but the render compiler never actually rendered a transition — always hard-cut regardless (see ADR-016's neighbor fix) |
+| 4 | Direct Publishing + Scale | 🟡 Engineering complete, verified live against a stub Meta client — the container-create/poll/publish state machine, OAuth connect flow, rate limiting, and duration validation all work end-to-end. Also found and fixed a real, previously-invisible bug while building this: `add_transition` validated and "applied" since Phase 1 but the render compiler never actually rendered a transition — always hard-cut regardless (see ADR-016's neighbor fix). **Product decision 2026-07-29: not pursuing Meta App Review** — see note directly below the table |
+
+**2026-07-29 product decision — Phase 4's publish flow is on hold, not being ripped out.**
+Direct publishing only pays for itself at *volume* (an agency/team publishing many Reels a day,
+where the rate-limit/duration checks and one-click flow actually save meaningful time). For a
+solo creator, export-and-manually-upload (already fully working since Phase 0) is a ~30-second
+task — not worth trading for weeks of Meta App Review lead time, standing up a Business account,
+and ongoing OAuth-token/Graph-API-version maintenance. The code stays as-is (real, tested,
+verified live against a stub client) so it's ready the moment someone actually wants to pursue
+App Review; effort going forward is redirected to polishing the export path everyone already
+uses — see "Export polish" under Phase 4's build tasks below.
 
 ---
 
@@ -341,6 +351,26 @@ stub Meta client (and against real Postgres/Redis/HTTP throughout) — what's mi
 user to actually publish is Meta App Review approval, a business/human process flagged back in
 Phase 2 and still not submitted, not an engineering gap. Cost tracking (credits_ledger, NFR-2)
 was already in place from Phase 0/1/2's render/agent-turn/AI-cutout debits.
+
+### Export polish (2026-07-29) — redirected effort per the product decision above
+
+Since direct publishing is on hold, the highest-value remaining work is the export path every
+user actually goes through today (render → download → manually post):
+
+- [x] Friendly download filenames — `GET /renders/:id`'s `download_url` used to save as the raw
+      storage key (a bare UUID like `renders/3f9a1e2b-....mp4`); `presignDownload` now accepts an
+      optional filename that becomes the presigned URL's `ResponseContentDisposition`, so a
+      download saves as `{ProjectName}-{final|preview}-{date}.mp4` instead. Confirmed live: a
+      real `GET` against the presigned URL returns `Content-Disposition: attachment;
+      filename="..."` with the correct name
+- [x] File size tracking — `render_jobs.file_size_bytes`, populated in `render-worker.ts` via a
+      real `statSync` on the encoded output (alongside the existing `duration_sec` from Phase 4's
+      ffprobe work), so the UI can show "what am I about to download" before committing to it
+- [x] Export polish UI — an inline `<video>` preview once a render completes (so a user can watch
+      the result before deciding to download at all), human-readable file size/duration/render
+      latency, and a preview-vs-final quality label. Verified live in the browser: a real render
+      showed a working, playable inline preview plus correctly formatted stats
+      (`2.0s · 218.0 KB · rendered in 3.3s`)
 
 ---
 

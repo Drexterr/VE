@@ -13,6 +13,7 @@ import {
   type ReferenceProfile,
   type RenderJob,
 } from "@/lib/api-client";
+import { formatBytes, formatDurationSec, formatMs } from "@/lib/format";
 
 // Phase 0 (ROADMAP.md): upload clips, apply a preset, watch ingest status, kick off a render.
 // Phase 1 adds the prompt bar (agent tool-calling loop) and the Timeline component below —
@@ -391,18 +392,26 @@ export default function Home() {
                 </button>
               </div>
               {render && (
-                <p className="mt-2 text-sm">
-                  Render {render.id}: <span className="font-mono">{render.status}</span>
-                  {render.download_url && (
+                <div className="mt-2 flex flex-col gap-2 text-sm">
+                  <p>
+                    Render {render.id}: <span className="font-mono">{render.status}</span>
+                    {render.export_settings?.preview && <span className="text-zinc-500"> (preview quality)</span>}
+                    {render.error_msg && <span className="text-red-500"> ({render.error_msg})</span>}
+                  </p>
+                  {render.status === "completed" && render.download_url && (
                     <>
-                      {" — "}
-                      <a className="underline" href={render.download_url}>
-                        download
+                      <video controls className="max-w-xs rounded border border-zinc-200 dark:border-zinc-800" src={render.download_url} />
+                      <p className="text-xs text-zinc-500">
+                        {render.duration_sec !== null && <span>{formatDurationSec(render.duration_sec)}</span>}
+                        {render.file_size_bytes !== null && <span> · {formatBytes(render.file_size_bytes)}</span>}
+                        {render.duration_ms !== null && <span> · rendered in {formatMs(render.duration_ms)}</span>}
+                      </p>
+                      <a className="w-fit text-sm underline" href={render.download_url} download>
+                        Download
                       </a>
                     </>
                   )}
-                  {render.error_msg && <span className="text-red-500"> ({render.error_msg})</span>}
-                </p>
+                </div>
               )}
               {error?.includes("402") && (
                 <p className="mt-1 text-sm text-amber-600">Insufficient credits — see credits_ledger (ADR-008).</p>

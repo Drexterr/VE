@@ -21,9 +21,26 @@ export async function presignUpload(projectId: string, filename: string): Promis
   return { uploadUrl, key };
 }
 
-export async function presignDownload(key: string): Promise<string> {
-  const command = new GetObjectCommand({ Bucket: config.s3.bucket, Key: key });
+/**
+ * Export polish: without `filename`, a download saves as the raw storage key — a UUID like
+ * `renders/3f9a1e2b-....mp4` — since that's the only name a browser has to go on. S3's
+ * `ResponseContentDisposition` overrides the filename the browser saves as *for this one
+ * presigned URL* without renaming (or copying) the actual object, so every other reader of the
+ * same key is unaffected.
+ */
+export async function presignDownload(key: string, filename?: string): Promise<string> {
+  const command = new GetObjectCommand({
+    Bucket: config.s3.bucket,
+    Key: key,
+    ...(filename ? { ResponseContentDisposition: `attachment; filename="${sanitizeFilename(filename)}"` } : {}),
+  });
   return getSignedUrl(client, command, { expiresIn: 900 });
+}
+
+function sanitizeFilename(name: string): string {
+  // A stray '"' would break out of the Content-Disposition value; strip anything that isn't
+  // filename-safe rather than trying to escape it.
+  return name.replace(/[^a-zA-Z0-9._ -]/g, "_");
 }
 
 export async function deleteObject(key: string): Promise<void> {

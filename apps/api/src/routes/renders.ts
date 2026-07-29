@@ -3,6 +3,7 @@ import { asyncHandler } from "../middleware/async-handler.js";
 import { getProject } from "../repositories/projects.js";
 import { getRenderJob } from "../repositories/render_jobs.js";
 import { createRenderJobWithCredits, InsufficientCreditsError, NoEDLError } from "../services/render/create-job.js";
+import { buildDownloadFilename } from "../services/render/download-filename.js";
 import { presignDownload } from "../services/storage.js";
 
 export const rendersRouter = Router();
@@ -34,7 +35,14 @@ rendersRouter.get(
     const job = await getRenderJob(req.params.id);
     if (!job) return res.status(404).json({ error: "not found" });
 
-    const download_url = job.status === "completed" && job.output_key ? await presignDownload(job.output_key) : null;
+    let download_url: string | null = null;
+    if (job.status === "completed" && job.output_key) {
+      // Export polish: a friendly filename needs the project's name, which the render job
+      // itself doesn't carry — the project row is the only place it lives.
+      const project = await getProject(job.project_id);
+      const filename = project ? buildDownloadFilename(project.name, job) : undefined;
+      download_url = await presignDownload(job.output_key, filename);
+    }
     // NFR-1 observability: total wall-clock time from job creation to terminal status, so
     // latency against the "low single-digit minutes" budget is visible without grepping logs.
     const duration_ms =

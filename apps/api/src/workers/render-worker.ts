@@ -1,6 +1,6 @@
 import { Worker } from "bullmq";
 import { Redis as IORedis } from "ioredis";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { config } from "../config/index.js";
@@ -91,11 +91,19 @@ const worker = new Worker(
       // Reels limits — probed from the real encoded file, not estimated from the EDL, since
       // transitions/speed ramps/freeze frames can all change total duration from a naive sum.
       const durationSec = await probeDurationSec(outputPath);
+      // Export polish: the other half of "what am I about to download" — a real byte count off
+      // the actual file, not an estimate.
+      const fileSizeBytes = statSync(outputPath).size;
 
       const outputKey = `renders/${render_job_id}.mp4`;
       await uploadFile(outputKey, outputPath);
 
-      await markRenderJob(render_job_id, { status: "completed", output_key: outputKey, duration_sec: durationSec });
+      await markRenderJob(render_job_id, {
+        status: "completed",
+        output_key: outputKey,
+        duration_sec: durationSec,
+        file_size_bytes: fileSizeBytes,
+      });
 
       const elapsedMs = Date.now() - startedAt;
       const withinBudget = elapsedMs <= NFR1_LATENCY_BUDGET_MS;

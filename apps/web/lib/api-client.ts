@@ -17,7 +17,10 @@ export type RenderJob = {
   id: string;
   status: "queued" | "processing" | "completed" | "failed";
   output_key: string | null;
+  export_settings: { preview?: boolean } | null;
   duration_sec: number | null;
+  file_size_bytes: number | null;
+  duration_ms: number | null;
   error_msg: string | null;
   download_url: string | null;
 };
