@@ -19,9 +19,10 @@ from ffprobe import has_audio_stream, probe_duration_sec
 from pipelines.asr import transcribe
 from pipelines.beats import detect_beats
 from pipelines.faces import detect_faces
+from pipelines.image_to_video import convert_image_to_clip, is_image_upload, IMAGE_CLIP_DURATION_SEC
 from pipelines.scenes import detect_scenes
 from pipelines.vision_tags import tag_segments
-from storage import download_to_file
+from storage import download_to_file, upload_file
 
 INGEST_QUEUE_KEY = "reels:ingest:queue"
 
@@ -34,6 +35,30 @@ def process_job(payload: dict) -> None:
         local_path = os.path.join(tmp_dir, "media")
         try:
             download_to_file(storage_key, local_path)
+
+            if is_image_upload(storage_key):
+                # A still image has no video understanding to run — no ASR (no audio), no scene
+                # cuts, no beat grid, no face tracking (across zero motion). Converting to a
+                # short clip first means every *other* consumer of media (compile.ts, the
+                # timeline UI, apply_preset) keeps treating "a clip" as "a video with in/out
+                # points" with zero special-casing — this is the only place that needs to know
+                # the upload started life as a photo.
+                converted_path = os.path.join(tmp_dir, "converted.mp4")
+                convert_image_to_clip(local_path, converted_path)
+                upload_file(converted_path, storage_key)  # overwrite: this key is now a video
+
+                duration_sec = IMAGE_CLIP_DURATION_SEC
+                post_analysis(
+                    media_id,
+                    transcript=[],
+                    scenes=[{"start_sec": 0.0, "end_sec": duration_sec}],
+                    tags=[],
+                    beats=None,
+                    faces=[],
+                    duration_sec=duration_sec,
+                )
+                return
+
             duration_sec = probe_duration_sec(local_path)
             has_audio = has_audio_stream(local_path)
 
@@ -43,7 +68,7 @@ def process_job(payload: dict) -> None:
             beats = detect_beats(local_path, has_audio)
             faces = detect_faces(local_path)
 
-            post_analysis(media_id, transcript, scenes, tags, beats, faces)
+            post_analysis(media_id, transcript, scenes, tags, beats, faces, duration_sec)
         except Exception as exc:  # noqa: BLE001 — any pipeline failure marks media failed, never half-applies
             try:
                 post_failure(media_id, str(exc))

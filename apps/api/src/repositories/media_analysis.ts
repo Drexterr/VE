@@ -25,6 +25,7 @@ export type MediaAnalysisInput = {
   tags?: unknown;
   beats?: unknown;
   faces?: unknown;
+  duration_sec?: number;
 };
 
 export async function saveMediaAnalysis(input: MediaAnalysisInput): Promise<void> {
@@ -46,7 +47,17 @@ export async function saveMediaAnalysis(input: MediaAnalysisInput): Promise<void
         toJsonb(input.faces),
       ],
     );
-    await client.query("UPDATE media SET status = 'ready', updated_at = now() WHERE id = $1", [input.media_id]);
+    // Real bug found while adding image-upload support: media.duration_sec was only ever set
+    // from an optimistic client-supplied value at creation time (the browser never actually
+    // supplies one), so it stayed NULL for every upload — apply.ts's `media.duration_sec ??
+    // targetDuration` fallback was silently always using the *target* duration instead of the
+    // real one whenever a media had no detected scenes, which could trim a preset-built clip
+    // past the end of the actual source. The ingest pipeline is the one place that knows the
+    // real, ffprobe'd duration — write it back here now that analysis has completed.
+    await client.query("UPDATE media SET status = 'ready', duration_sec = COALESCE($2, duration_sec), updated_at = now() WHERE id = $1", [
+      input.media_id,
+      input.duration_sec ?? null,
+    ]);
     await client.query("COMMIT");
   } catch (err) {
     await client.query("ROLLBACK");

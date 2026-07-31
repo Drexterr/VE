@@ -14,22 +14,24 @@ const EASINGS: Easing[] = ["linear", "ease_in", "ease_out", "ease_in_out"];
 const KEYFRAME_PROPERTIES: Keyframe["property"][] = ["position_x", "position_y", "scale", "rotation", "opacity"];
 
 function fieldClass() {
-  return "rounded border border-zinc-300 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900";
+  return "rounded-md border border-gray-300 px-2 py-1 text-xs text-gray-700 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100";
 }
 
 function buttonClass() {
-  return "rounded border border-zinc-300 px-2 py-1 text-xs hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-900";
+  return "rounded-md border border-gray-300 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-40";
 }
 
 export function ClipInspector({
   projectId,
   clip,
+  label,
   playheadSec,
   onOperation,
   onCutoutRequested,
 }: {
   projectId: string;
   clip: Clip;
+  label: string;
   playheadSec: number;
   onOperation: (op: Operation) => Promise<void>;
   onCutoutRequested: () => void;
@@ -98,12 +100,12 @@ export function ClipInspector({
   const isTextLikeClip = clip.text !== undefined;
 
   return (
-    <div className="flex flex-col gap-3 rounded border border-zinc-200 p-3 text-xs dark:border-zinc-800">
-      <p className="font-medium">Clip: {clip.text?.text ?? clip.media_id ?? clip.id}</p>
+    <div className="flex flex-col gap-4 rounded-lg border border-gray-200 bg-gray-50/60 p-4 text-xs">
+      <p className="font-semibold text-gray-800">Clip: {label}</p>
 
       {!isTextLikeClip && (
         <div className="flex flex-col gap-2">
-          <p className="font-medium text-zinc-500">Chroma key</p>
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Chroma key</p>
           <div className="flex flex-wrap items-center gap-2">
             <label className="flex items-center gap-1">
               Color
@@ -160,7 +162,7 @@ export function ClipInspector({
       )}
 
       <div className="flex flex-col gap-2">
-        <p className="font-medium text-zinc-500">Effects</p>
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Effects</p>
         <div className="flex flex-wrap gap-2">
           <button className={buttonClass()} disabled={busy} onClick={() => run({ tool: "apply_effect", clip_id: clip.id, effect: { type: "blur", amount: 0.4 } })}>
             Blur
@@ -191,7 +193,7 @@ export function ClipInspector({
       </div>
 
       <div className="flex flex-col gap-2">
-        <p className="font-medium text-zinc-500">Keyframe (at playhead, {playheadSec.toFixed(1)}s)</p>
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Keyframe (at playhead, {playheadSec.toFixed(1)}s)</p>
         <div className="flex flex-wrap items-center gap-2">
           <select className={fieldClass()} value={kfProperty} onChange={(e) => setKfProperty(e.target.value as Keyframe["property"])}>
             {KEYFRAME_PROPERTIES.map((p) => (
@@ -229,13 +231,13 @@ export function ClipInspector({
           </button>
         </div>
         {clip.keyframes.length > 0 && (
-          <p className="text-zinc-500">{clip.keyframes.length} keyframe(s) on this clip.</p>
+          <p className="text-gray-500">{clip.keyframes.length} keyframe(s) on this clip.</p>
         )}
       </div>
 
       {!isTextLikeClip && (
         <div className="flex flex-col gap-2">
-          <p className="font-medium text-zinc-500">AI background removal (separately credited, ADR-009)</p>
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">AI background removal (separately credited, ADR-009)</p>
           <div className="flex flex-wrap items-center gap-2">
             <select
               className={fieldClass()}
@@ -252,7 +254,7 @@ export function ClipInspector({
               Remove background
             </button>
             {cutout && (
-              <span className="text-zinc-500">
+              <span className="text-gray-500">
                 status: <span className="font-mono">{cutout.status}</span>
                 {cutout.status === "pending" && " (matting…)"}
                 {cutout.error_msg && ` — ${cutout.error_msg}`}

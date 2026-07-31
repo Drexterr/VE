@@ -8,8 +8,8 @@ export const analysisRouter = Router();
 analysisRouter.post(
   "/:mediaId/analysis",
   asyncHandler(async (req, res) => {
-    const { transcript, scenes, tags, beats, faces } = req.body ?? {};
-    await saveMediaAnalysis({ media_id: req.params.mediaId, transcript, scenes, tags, beats, faces });
+    const { transcript, scenes, tags, beats, faces, duration_sec } = req.body ?? {};
+    await saveMediaAnalysis({ media_id: req.params.mediaId, transcript, scenes, tags, beats, faces, duration_sec });
     res.status(204).end();
   }),
 );

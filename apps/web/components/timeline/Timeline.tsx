@@ -2,6 +2,10 @@
 
 import type { Clip, EDL, Operation, Track } from "@reels/edl-schema";
 import { useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/primitives";
+import { LoaderIcon, ScissorsIcon, TrashIcon } from "@/components/ui/icons";
+import type { Media } from "@/lib/api-client";
+import { mediaDisplayName } from "@/lib/format";
 import { ClipInspector } from "./ClipInspector";
 import { clipDurationSec, computeMove, computeTrimLeft, computeTrimRight, secondsToPixels } from "./geometry";
 
@@ -9,10 +13,10 @@ const PX_PER_SEC = 60;
 const TRIM_HANDLE_PX = 8;
 
 const TRACK_COLORS: Record<Track["kind"], string> = {
-  video: "bg-blue-500/80",
-  audio: "bg-emerald-500/80",
-  caption: "bg-amber-500/80",
-  text: "bg-purple-500/80",
+  video: "bg-blue-500",
+  audio: "bg-emerald-500",
+  caption: "bg-amber-500",
+  text: "bg-purple-500",
 };
 
 type DragMode = "move" | "trim-left" | "trim-right";
@@ -21,11 +25,13 @@ type DragState = { clipId: string; mode: DragMode; startX: number; deltaX: numbe
 export function Timeline({
   projectId,
   edl,
+  media,
   onOperation,
   onEdlReplaced,
 }: {
   projectId: string;
   edl: EDL;
+  media: Media[];
   onOperation: (op: Operation) => Promise<void>;
   onEdlReplaced: () => void;
 }) {
@@ -34,6 +40,11 @@ export function Timeline({
   const [drag, setDrag] = useState<DragState | null>(null);
   const [busy, setBusy] = useState(false);
   const dragRef = useRef<DragState | null>(null);
+
+  const mediaNameById = new Map(media.map((m) => [m.id, mediaDisplayName(m.storage_key)]));
+  function clipLabel(clip: Clip): string {
+    return clip.text?.text ?? (clip.media_id && mediaNameById.get(clip.media_id)) ?? clip.media_id ?? clip.id;
+  }
 
   const allClips = edl.tracks.flatMap((t) => t.clips);
   const totalDurationSec = Math.max(15, ...allClips.map((c) => c.start_time_sec + clipDurationSec(c)), 0);
@@ -134,40 +145,36 @@ export function Timeline({
   }
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-3">
       <div className="flex items-center gap-2">
-        <button
-          className="rounded border border-zinc-300 px-2 py-1 text-xs hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-900"
-          disabled={!selectedClipId || busy}
-          onClick={handleDelete}
-        >
+        <Button size="sm" variant="danger" disabled={!selectedClipId || busy} onClick={handleDelete}>
+          <TrashIcon className="h-3.5 w-3.5" />
           Delete clip
-        </button>
-        <button
-          className="rounded border border-zinc-300 px-2 py-1 text-xs hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-900"
-          disabled={!selectedClipId || busy}
-          onClick={handleSplit}
-        >
+        </Button>
+        <Button size="sm" disabled={!selectedClipId || busy} onClick={handleSplit}>
+          <ScissorsIcon className="h-3.5 w-3.5" />
           Split at playhead ({playheadSec.toFixed(1)}s)
-        </button>
-        {busy && <span className="text-xs text-zinc-500">saving…</span>}
+        </Button>
+        {busy && (
+          <span className="flex items-center gap-1 text-xs text-gray-400">
+            <LoaderIcon className="h-3 w-3" />
+            saving…
+          </span>
+        )}
       </div>
 
-      <div
-        className="relative overflow-x-auto rounded border border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950"
-        style={{ width: "100%" }}
-      >
+      <div className="relative overflow-x-auto rounded-lg border border-gray-200 bg-gray-50/60" style={{ width: "100%" }}>
         <div
-          className="relative cursor-crosshair select-none border-b border-zinc-200 text-[10px] text-zinc-400 dark:border-zinc-800"
-          style={{ width: secondsToPixels(totalDurationSec, PX_PER_SEC), height: 20 }}
+          className="relative cursor-crosshair select-none border-b border-gray-200 bg-white text-[10px] text-gray-400"
+          style={{ width: secondsToPixels(totalDurationSec, PX_PER_SEC), height: 22 }}
           onClick={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
             setPlayheadSec(Math.max(0, (e.clientX - rect.left) / PX_PER_SEC));
           }}
         >
           {Array.from({ length: Math.ceil(totalDurationSec) + 1 }).map((_, s) => (
-            <span key={s} className="absolute top-0" style={{ left: secondsToPixels(s, PX_PER_SEC) }}>
-              {s % 5 === 0 ? `${s}s` : "·"}
+            <span key={s} className="absolute top-1" style={{ left: secondsToPixels(s, PX_PER_SEC) }}>
+              {s % 5 === 0 ? <span className="font-medium text-gray-500">{s}s</span> : "·"}
             </span>
           ))}
         </div>
@@ -176,10 +183,12 @@ export function Timeline({
           <div
             className="pointer-events-none absolute top-0 z-10 h-full w-px bg-red-500"
             style={{ left: secondsToPixels(playheadSec, PX_PER_SEC) }}
-          />
+          >
+            <div className="absolute -left-1 -top-0.5 h-2 w-2 rounded-full bg-red-500" />
+          </div>
           {edl.tracks.map((track) => (
-            <div key={track.id} className="relative flex h-14 items-center border-b border-zinc-200 dark:border-zinc-800">
-              <span className="pointer-events-none absolute left-1 top-1 z-20 text-[10px] uppercase text-zinc-400">
+            <div key={track.id} className="relative flex h-14 items-center border-b border-gray-200 last:border-b-0">
+              <span className="pointer-events-none absolute left-1.5 top-1.5 z-20 rounded bg-white/90 px-1 text-[9px] font-semibold uppercase tracking-wide text-gray-400 ring-1 ring-gray-100">
                 {track.kind}
               </span>
               {track.clips.map((clip) => {
@@ -201,19 +210,19 @@ export function Timeline({
                 return (
                   <div
                     key={clip.id}
-                    className={`absolute top-1 h-12 rounded ${TRACK_COLORS[track.kind]} ${
-                      selectedClipId === clip.id ? "ring-2 ring-white" : ""
-                    } flex cursor-grab items-center overflow-hidden px-1 text-[10px] text-white active:cursor-grabbing`}
+                    className={`absolute top-1.5 h-11 rounded-md shadow-sm ${TRACK_COLORS[track.kind]} ${
+                      selectedClipId === clip.id ? "ring-2 ring-offset-1 ring-indigo-500" : ""
+                    } flex cursor-grab items-center overflow-hidden px-2 text-[11px] font-medium text-white active:cursor-grabbing`}
                     style={{ left: Math.max(0, left), width: Math.max(4, width) }}
                     onMouseDown={(e) => startDrag(e, clip.id, "move")}
-                    title={clip.text?.text ?? clip.media_id ?? clip.id}
+                    title={clipLabel(clip)}
                   >
                     <div
                       className="absolute left-0 top-0 h-full cursor-ew-resize"
                       style={{ width: TRIM_HANDLE_PX }}
                       onMouseDown={(e) => startDrag(e, clip.id, "trim-left")}
                     />
-                    <span className="truncate">{clip.text?.text ?? clip.media_id ?? clip.id}</span>
+                    <span className="truncate">{clipLabel(clip)}</span>
                     <div
                       className="absolute right-0 top-0 h-full cursor-ew-resize"
                       style={{ width: TRIM_HANDLE_PX }}
@@ -227,7 +236,7 @@ export function Timeline({
         </div>
       </div>
 
-      <p className="text-xs text-zinc-500">
+      <p className="text-xs text-gray-400">
         Drag a clip to move it, drag its edges to trim, click to select. Click the ruler to set the playhead, then
         Split. Waveform display and ripple/roll trim modes aren&apos;t implemented yet (see ROADMAP.md).
       </p>
@@ -236,6 +245,7 @@ export function Timeline({
         <ClipInspector
           projectId={projectId}
           clip={selectedClip}
+          label={clipLabel(selectedClip)}
           playheadSec={playheadSec}
           onOperation={onOperation}
           onCutoutRequested={onEdlReplaced}

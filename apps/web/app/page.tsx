@@ -3,6 +3,21 @@
 import type { EDL, Operation } from "@reels/edl-schema";
 import { useEffect, useState } from "react";
 import { Timeline } from "@/components/timeline/Timeline";
+import { Button, Card, Input, SectionHeader, StatusBadge } from "@/components/ui/primitives";
+import {
+  AlertCircleIcon,
+  DownloadIcon,
+  FilmIcon,
+  ImageIcon,
+  InstagramIcon,
+  LayersIcon,
+  LinkIcon,
+  PlayIcon,
+  ScissorsIcon,
+  SparklesIcon,
+  UndoIcon,
+  UploadIcon,
+} from "@/components/ui/icons";
 import {
   api,
   type AgentEditResult,
@@ -13,7 +28,13 @@ import {
   type ReferenceProfile,
   type RenderJob,
 } from "@/lib/api-client";
-import { formatBytes, formatDurationSec, formatMs } from "@/lib/format";
+import { formatBytes, formatDurationSec, formatMs, mediaDisplayName, shortId } from "@/lib/format";
+
+const IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"]);
+function isImageMedia(storageKey: string): boolean {
+  const ext = storageKey.split(".").pop()?.toLowerCase();
+  return !!ext && IMAGE_EXTENSIONS.has(ext);
+}
 
 // Phase 0 (ROADMAP.md): upload clips, apply a preset, watch ingest status, kick off a render.
 // Phase 1 adds the prompt bar (agent tool-calling loop) and the Timeline component below —
@@ -196,272 +217,295 @@ export default function Home() {
   }
 
   return (
-    <div className="min-h-screen bg-zinc-50 p-8 font-sans dark:bg-black dark:text-zinc-50">
-      <main className="mx-auto flex max-w-5xl flex-col gap-6">
-        <h1 className="text-2xl font-semibold">Reels AI Editor</h1>
+    <div className="min-h-screen bg-gray-50">
+      <header className="border-b border-gray-200 bg-white">
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white">
+              <SparklesIcon className="h-4.5 w-4.5" />
+            </div>
+            <span className="text-base font-semibold text-gray-900">Reels AI Editor</span>
+          </div>
+          {project && (
+            <div className="flex items-center gap-2 rounded-full border border-gray-200 bg-gray-50 px-3 py-1.5 text-xs text-gray-500">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+              <span className="font-medium text-gray-700">{project.name}</span>
+              <span className="text-gray-300">·</span>
+              <span className="font-mono">{shortId(project.id)}</span>
+            </div>
+          )}
+        </div>
+      </header>
 
+      <main className="mx-auto max-w-7xl px-6 py-8">
         {!project && (
-          <div className="flex flex-col gap-3 rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-            <label className="text-sm">
-              Dev user id (run <code>npm run seed:dev-user --workspace apps/api</code> once to get one)
-            </label>
-            <input
-              className="rounded border border-zinc-300 px-3 py-2 dark:border-zinc-700 dark:bg-zinc-900"
-              value={userId}
-              onChange={(e) => {
-                setUserId(e.target.value);
-                localStorage.setItem("dev_user_id", e.target.value);
-              }}
-              placeholder="user id (uuid)"
-            />
-            <button
-              className="rounded bg-black px-4 py-2 text-white disabled:opacity-40 dark:bg-white dark:text-black"
-              disabled={!userId}
-              onClick={handleCreateProject}
-            >
-              Create project
-            </button>
+          <div className="mx-auto max-w-md">
+            <Card className="p-6">
+              <SectionHeader
+                icon={<FilmIcon className="h-4 w-4" />}
+                title="Start a new project"
+                subtitle="Enter your dev user id to create a project and open the editor."
+              />
+              <label className="mb-1.5 block text-xs text-gray-500">
+                Dev user id — run <code className="rounded bg-gray-100 px-1 py-0.5 text-[11px]">npm run seed:dev-user --workspace apps/api</code> once
+                to get one
+              </label>
+              <Input
+                value={userId}
+                onChange={(e) => {
+                  setUserId(e.target.value);
+                  localStorage.setItem("dev_user_id", e.target.value);
+                }}
+                placeholder="user id (uuid)"
+              />
+              <Button variant="primary" className="mt-3 w-full" disabled={!userId} onClick={handleCreateProject}>
+                Create project
+              </Button>
+            </Card>
           </div>
         )}
 
         {project && (
-          <>
-            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-              <p className="text-sm text-zinc-500">Project: {project.name} ({project.id})</p>
-              <input
-                type="file"
-                accept="video/*"
-                className="mt-3"
-                onChange={(e) => e.target.files?.[0] && handleUpload(e.target.files[0])}
-              />
-            </div>
-
-            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-              <h2 className="mb-2 font-medium">Media</h2>
-              {media.length === 0 && <p className="text-sm text-zinc-500">No media uploaded yet.</p>}
-              <ul className="flex flex-col gap-1">
-                {media.map((m) => (
-                  <li key={m.id} className="text-sm">
-                    {m.storage_key} — <span className="font-mono">{m.status}</span>
-                    {m.error_msg && <span className="text-red-500"> ({m.error_msg})</span>}
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-              <h2 className="mb-2 font-medium">Ask the agent</h2>
-              <div className="flex gap-2">
-                <input
-                  className="flex-1 rounded border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleAgentEdit()}
-                  placeholder="e.g. cut this into a 15s hype reel with captions"
-                  disabled={agentBusy}
-                />
-                <button
-                  className="rounded bg-black px-4 py-2 text-sm text-white disabled:opacity-40 dark:bg-white dark:text-black"
-                  onClick={handleAgentEdit}
-                  disabled={agentBusy || !prompt.trim()}
-                >
-                  {agentBusy ? "Thinking…" : "Send"}
-                </button>
-              </div>
-              {agentResult && (
-                <div className="mt-3 flex flex-col gap-1 text-sm">
-                  {agentResult.summary && <p className="italic text-zinc-600 dark:text-zinc-400">{agentResult.summary}</p>}
-                  {agentResult.operations.length === 0 && (
-                    <p className="text-zinc-500">The agent made no changes this turn.</p>
-                  )}
-                  {agentResult.operations.map((op, i) => (
-                    <p key={i} className="text-zinc-600 dark:text-zinc-400">
-                      <span className="font-mono text-xs">{op.tool}</span>
-                      {op.reasoning && <span> — {op.reasoning}</span>}
-                    </p>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-              <h2 className="mb-2 font-medium">Match a reference (Phase 3)</h2>
-              <p className="mb-2 text-xs text-zinc-500">
-                Paste a public reel/video link to extract its cut timing and pacing as a structural brief for the agent —
-                never the reference&apos;s actual video or audio (see DECISIONS.md ADR-002). Most links will fail closed:
-                official platform APIs rarely expose a raw downloadable video URL, and this never falls back to scraping.
-              </p>
-              <div className="flex gap-2">
-                <input
-                  className="flex-1 rounded border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
-                  value={referenceUrl}
-                  onChange={(e) => setReferenceUrl(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleAnalyzeReference()}
-                  placeholder="https://instagram.com/reel/..."
-                  disabled={referenceBusy}
-                />
-                <button
-                  className="rounded border border-zinc-300 px-4 py-2 text-sm hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-900"
-                  onClick={handleAnalyzeReference}
-                  disabled={referenceBusy || !referenceUrl.trim()}
-                >
-                  {referenceBusy ? "Analyzing…" : "Analyze"}
-                </button>
-              </div>
-              {referenceProfiles.length > 0 && (
-                <ul className="mt-3 flex flex-col gap-1 text-sm">
-                  {referenceProfiles.map((p) => (
-                    <li key={p.id} className="flex items-center gap-2">
-                      <input
-                        type="radio"
-                        name="reference-profile"
-                        checked={selectedReferenceProfileId === p.id}
-                        disabled={p.status !== "ready"}
-                        onChange={() => setSelectedReferenceProfileId(p.id)}
-                      />
-                      <span className="truncate text-zinc-600 dark:text-zinc-400">{p.source_url}</span>
-                      <span className="font-mono text-xs">{p.status}</span>
-                      {p.error_msg && <span className="text-xs text-red-500">{p.error_msg}</span>}
-                    </li>
-                  ))}
-                  {selectedReferenceProfileId && (
-                    <button
-                      className="mt-1 w-fit text-xs text-zinc-500 underline"
-                      onClick={() => setSelectedReferenceProfileId(null)}
-                    >
-                      Clear selection
-                    </button>
-                  )}
-                </ul>
-              )}
-              {selectedReferenceProfileId && (
-                <p className="mt-2 text-xs text-amber-600">
-                  Selected — the next agent request below will use this structural profile as a brief.
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-[360px_1fr] lg:items-start">
+            <aside className="flex flex-col gap-6">
+              <Card className="p-5">
+                <SectionHeader icon={<UploadIcon className="h-4 w-4" />} title="Media" />
+                <label className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-500">
+                  <UploadIcon className="h-4 w-4" />
+                  Upload video or photo
+                  <input
+                    type="file"
+                    accept="video/*,image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      if (e.target.files?.[0]) handleUpload(e.target.files[0]);
+                      e.target.value = ""; // allow re-selecting the same file after an upload
+                    }}
+                  />
+                </label>
+                <p className="mt-2 text-xs leading-relaxed text-gray-500">
+                  Photos are converted into a short video clip (with a subtle zoom) so they work in the timeline just
+                  like footage.
                 </p>
-              )}
-            </div>
+                {media.length === 0 ? (
+                  <p className="mt-4 text-center text-xs text-gray-400">No media uploaded yet.</p>
+                ) : (
+                  <ul className="mt-4 flex flex-col gap-2">
+                    {media.map((m) => (
+                      <li key={m.id} className="flex items-center gap-2.5 rounded-lg border border-gray-100 bg-gray-50 px-2.5 py-2">
+                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-white text-gray-400 ring-1 ring-gray-200">
+                          {isImageMedia(m.storage_key) ? <ImageIcon className="h-3.5 w-3.5" /> : <FilmIcon className="h-3.5 w-3.5" />}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate text-xs font-medium text-gray-700">{mediaDisplayName(m.storage_key)}</p>
+                          {m.error_msg && <p className="truncate text-[11px] text-red-500">{m.error_msg}</p>}
+                        </div>
+                        <StatusBadge status={m.status} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Card>
 
-            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-              <h2 className="mb-2 font-medium">Presets</h2>
-              <div className="flex flex-wrap gap-2">
-                {presets.map((p) => (
-                  <button
-                    key={p.id}
-                    className="rounded border border-zinc-300 px-3 py-1.5 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900"
-                    onClick={() => handleApplyPreset(p.id)}
-                  >
-                    {p.name}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-              <h2 className="mb-2 font-medium">Timeline</h2>
-              {edl ? (
-                <Timeline
-                  projectId={project.id}
-                  edl={edl}
-                  onOperation={handleTimelineOperation}
-                  onEdlReplaced={() => api.getEDL(project.id).then(setEdl).catch(() => {})}
-                />
-              ) : (
-                <p className="text-sm text-zinc-500">Loading…</p>
-              )}
-            </div>
-
-            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-              <div className="flex gap-2">
-                <button
-                  className="rounded bg-black px-4 py-2 text-white disabled:opacity-40 dark:bg-white dark:text-black"
-                  onClick={() => handleRender(false)}
-                >
-                  Render final
-                </button>
-                <button
-                  className="rounded border border-zinc-300 px-4 py-2 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900"
-                  onClick={() => handleRender(true)}
-                >
-                  Preview (cheaper, lower-res)
-                </button>
-                <button
-                  className="rounded border border-zinc-300 px-4 py-2 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900"
-                  onClick={handleUndo}
-                >
-                  Undo
-                </button>
-              </div>
-              {render && (
-                <div className="mt-2 flex flex-col gap-2 text-sm">
-                  <p>
-                    Render {render.id}: <span className="font-mono">{render.status}</span>
-                    {render.export_settings?.preview && <span className="text-zinc-500"> (preview quality)</span>}
-                    {render.error_msg && <span className="text-red-500"> ({render.error_msg})</span>}
-                  </p>
-                  {render.status === "completed" && render.download_url && (
-                    <>
-                      <video controls className="max-w-xs rounded border border-zinc-200 dark:border-zinc-800" src={render.download_url} />
-                      <p className="text-xs text-zinc-500">
-                        {render.duration_sec !== null && <span>{formatDurationSec(render.duration_sec)}</span>}
-                        {render.file_size_bytes !== null && <span> · {formatBytes(render.file_size_bytes)}</span>}
-                        {render.duration_ms !== null && <span> · rendered in {formatMs(render.duration_ms)}</span>}
+              <Card className="p-5">
+                <SectionHeader icon={<SparklesIcon className="h-4 w-4" />} title="Ask the agent" />
+                <div className="flex gap-2">
+                  <Input
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && handleAgentEdit()}
+                    placeholder="e.g. cut this into a 15s hype reel with captions"
+                    disabled={agentBusy}
+                  />
+                  <Button variant="primary" onClick={handleAgentEdit} loading={agentBusy} disabled={!prompt.trim()}>
+                    {agentBusy ? "Thinking…" : "Send"}
+                  </Button>
+                </div>
+                {agentResult && (
+                  <div className="mt-3 flex flex-col gap-1.5 rounded-lg bg-indigo-50/60 p-3 text-xs">
+                    {agentResult.summary && <p className="italic text-gray-700">{agentResult.summary}</p>}
+                    {agentResult.operations.length === 0 && <p className="text-gray-500">The agent made no changes this turn.</p>}
+                    {agentResult.operations.map((op, i) => (
+                      <p key={i} className="text-gray-600">
+                        <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 ring-1 ring-indigo-100">{op.tool}</span>
+                        {op.reasoning && <span> — {op.reasoning}</span>}
                       </p>
-                      <a className="w-fit text-sm underline" href={render.download_url} download>
-                        Download
-                      </a>
-                    </>
-                  )}
-                </div>
-              )}
-              {error?.includes("402") && (
-                <p className="mt-1 text-sm text-amber-600">Insufficient credits — see credits_ledger (ADR-008).</p>
-              )}
-            </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
 
-            <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-              <h2 className="mb-2 font-medium">Publish to Instagram (Phase 4)</h2>
-              <p className="mb-2 text-xs text-zinc-500">
-                Requires a Meta Developer App cleared through App Review (SRD §9) — not something this environment has;
-                the connect/publish flow below is real but will only work end-to-end against real Meta credentials.
-              </p>
-              <div className="flex flex-wrap items-center gap-2">
-                <a
-                  className="rounded border border-zinc-300 px-3 py-1.5 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-900"
-                  href={api.instagramConnectUrl(project.user_id)}
-                >
-                  Connect Instagram
-                </a>
-                {instagramConnected === "connected" && <span className="text-xs text-emerald-600">Connected</span>}
-                {instagramConnected === "error" && <span className="text-xs text-red-500">Connection failed</span>}
-              </div>
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <input
-                  className="flex-1 rounded border border-zinc-300 px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900"
-                  value={publishCaption}
-                  onChange={(e) => setPublishCaption(e.target.value)}
-                  placeholder="Caption (optional)"
+              <Card className="p-5">
+                <SectionHeader
+                  icon={<LinkIcon className="h-4 w-4" />}
+                  title="Match a reference"
+                  subtitle="Paste a public reel/video link to extract its cut timing and pacing as a structural brief for the agent — never the reference's actual video or audio. Most links fail closed: official platform APIs rarely expose a raw downloadable video URL, and this never falls back to scraping."
                 />
-                <button
-                  className="rounded border border-zinc-300 px-4 py-2 text-sm hover:bg-zinc-100 disabled:opacity-40 dark:border-zinc-700 dark:hover:bg-zinc-900"
-                  onClick={handlePublish}
-                  disabled={!render || render.status !== "completed"}
-                >
-                  Publish
-                </button>
-              </div>
-              {!render && <p className="mt-1 text-xs text-zinc-500">Render final first — publishing needs a completed render.</p>}
-              {publishJob && (
-                <p className="mt-2 text-sm">
-                  Publish {publishJob.id}: <span className="font-mono">{publishJob.status}</span>
-                  {publishJob.ig_media_id && <span> — IG media id: {publishJob.ig_media_id}</span>}
-                  {publishJob.error_msg && <span className="text-red-500"> ({publishJob.error_msg})</span>}
-                </p>
-              )}
+                <div className="flex gap-2">
+                  <Input
+                    value={referenceUrl}
+                    onChange={(e) => setReferenceUrl(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && handleAnalyzeReference()}
+                    placeholder="https://instagram.com/reel/..."
+                    disabled={referenceBusy}
+                  />
+                  <Button onClick={handleAnalyzeReference} loading={referenceBusy} disabled={!referenceUrl.trim()}>
+                    {referenceBusy ? "Analyzing…" : "Analyze"}
+                  </Button>
+                </div>
+                {referenceProfiles.length > 0 && (
+                  <ul className="mt-3 flex flex-col gap-1.5">
+                    {referenceProfiles.map((p) => (
+                      <li key={p.id} className="flex items-center gap-2 rounded-lg border border-gray-100 bg-gray-50 px-2.5 py-1.5 text-xs">
+                        <input
+                          type="radio"
+                          name="reference-profile"
+                          checked={selectedReferenceProfileId === p.id}
+                          disabled={p.status !== "ready"}
+                          onChange={() => setSelectedReferenceProfileId(p.id)}
+                          className="accent-indigo-600"
+                        />
+                        <span className="min-w-0 flex-1 truncate text-gray-600">{p.source_url}</span>
+                        <StatusBadge status={p.status} />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {selectedReferenceProfileId && (
+                  <div className="mt-2 flex items-center justify-between gap-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-700">
+                    <span>Selected — the next agent request will use this as a brief.</span>
+                    <button className="shrink-0 font-medium underline" onClick={() => setSelectedReferenceProfileId(null)}>
+                      Clear
+                    </button>
+                  </div>
+                )}
+              </Card>
+
+              <Card className="p-5">
+                <SectionHeader icon={<LayersIcon className="h-4 w-4" />} title="Presets" />
+                <div className="flex flex-wrap gap-2">
+                  {presets.map((p) => (
+                    <button
+                      key={p.id}
+                      className="rounded-full border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 transition-colors hover:border-indigo-200 hover:bg-indigo-50 hover:text-indigo-700"
+                      onClick={() => handleApplyPreset(p.id)}
+                    >
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+              </Card>
+            </aside>
+
+            <div className="flex flex-col gap-6">
+              <Card className="p-5">
+                <SectionHeader icon={<ScissorsIcon className="h-4 w-4" />} title="Timeline" />
+                {edl ? (
+                  <Timeline
+                    projectId={project.id}
+                    edl={edl}
+                    media={media}
+                    onOperation={handleTimelineOperation}
+                    onEdlReplaced={() => api.getEDL(project.id).then(setEdl).catch(() => {})}
+                  />
+                ) : (
+                  <p className="text-sm text-gray-400">Loading…</p>
+                )}
+              </Card>
+
+              <Card className="p-5">
+                <SectionHeader icon={<PlayIcon className="h-4 w-4" />} title="Render & export" />
+                <div className="flex flex-wrap gap-2">
+                  <Button variant="primary" onClick={() => handleRender(false)}>
+                    <PlayIcon className="h-3.5 w-3.5" />
+                    Render final
+                  </Button>
+                  <Button onClick={() => handleRender(true)}>Preview (cheaper, lower-res)</Button>
+                  <Button variant="ghost" onClick={handleUndo}>
+                    <UndoIcon className="h-3.5 w-3.5" />
+                    Undo
+                  </Button>
+                </div>
+                {render && (
+                  <div className="mt-4 flex flex-col gap-3 border-t border-gray-100 pt-4">
+                    <div className="flex items-center gap-2 text-xs text-gray-500">
+                      <span className="font-mono">{shortId(render.id)}</span>
+                      <StatusBadge status={render.status} />
+                      {render.export_settings?.preview && <span className="text-gray-400">preview quality</span>}
+                      {render.error_msg && <span className="text-red-500">{render.error_msg}</span>}
+                    </div>
+                    {render.status === "completed" && render.download_url && (
+                      <>
+                        <video
+                          controls
+                          className="max-w-xs rounded-lg border border-gray-200 shadow-sm"
+                          src={render.download_url}
+                        />
+                        <p className="text-xs text-gray-500">
+                          {render.duration_sec !== null && <span>{formatDurationSec(render.duration_sec)}</span>}
+                          {render.file_size_bytes !== null && <span> · {formatBytes(render.file_size_bytes)}</span>}
+                          {render.duration_ms !== null && <span> · rendered in {formatMs(render.duration_ms)}</span>}
+                        </p>
+                        <a href={render.download_url} download>
+                          <Button variant="secondary" size="sm">
+                            <DownloadIcon className="h-3.5 w-3.5" />
+                            Download
+                          </Button>
+                        </a>
+                      </>
+                    )}
+                  </div>
+                )}
+                {error?.includes("402") && (
+                  <p className="mt-2 flex items-center gap-1.5 text-sm text-amber-600">
+                    <AlertCircleIcon className="h-4 w-4 shrink-0" />
+                    Insufficient credits — see credits_ledger (ADR-008).
+                  </p>
+                )}
+              </Card>
+
+              <Card className="p-5">
+                <SectionHeader
+                  icon={<InstagramIcon className="h-4 w-4" />}
+                  title="Publish to Instagram"
+                  subtitle="Requires a Meta Developer App cleared through App Review — not something this environment has; the connect/publish flow below is real but will only work end-to-end against real Meta credentials."
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <a href={api.instagramConnectUrl(project.user_id)}>
+                    <Button size="sm">
+                      <InstagramIcon className="h-3.5 w-3.5" />
+                      Connect Instagram
+                    </Button>
+                  </a>
+                  {instagramConnected === "connected" && <StatusBadge status="ready" />}
+                  {instagramConnected === "error" && <StatusBadge status="failed" />}
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <Input value={publishCaption} onChange={(e) => setPublishCaption(e.target.value)} placeholder="Caption (optional)" />
+                  <Button onClick={handlePublish} disabled={!render || render.status !== "completed"}>
+                    Publish
+                  </Button>
+                </div>
+                {!render && <p className="mt-2 text-xs text-gray-400">Render final first — publishing needs a completed render.</p>}
+                {publishJob && (
+                  <div className="mt-3 flex items-center gap-2 border-t border-gray-100 pt-3 text-xs text-gray-500">
+                    <span className="font-mono">{shortId(publishJob.id)}</span>
+                    <StatusBadge status={publishJob.status} />
+                    {publishJob.ig_media_id && <span>IG media id: {publishJob.ig_media_id}</span>}
+                    {publishJob.error_msg && <span className="text-red-500">{publishJob.error_msg}</span>}
+                  </div>
+                )}
+              </Card>
             </div>
-          </>
+          </div>
         )}
 
-        {error && <p className="text-sm text-red-500">{error}</p>}
+        {error && (
+          <div className="mt-6 flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+            <AlertCircleIcon className="h-4 w-4 shrink-0" />
+            {error}
+          </div>
+        )}
       </main>
     </div>
   );
