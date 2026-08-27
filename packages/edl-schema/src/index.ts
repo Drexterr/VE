@@ -97,6 +97,15 @@ export const TrackSchema = z.object({
 });
 export type Track = z.infer<typeof TrackSchema>;
 
+// Multi-track compositing (DECISIONS.md ADR-018): array order among a project's "video" tracks
+// IS z-order — the first video track is the base layer (rendered as before: sequential
+// concat + transitions), every video track after it is a time-positioned overlay layer
+// (picture-in-picture, split-screen halves, cutaways) composited on top at its clips'
+// start_time_sec, using the same keyframe-driven position/scale/rotation/opacity a single
+// canvas-composited clip already supports. This is not encoded as a numeric field on Track —
+// the array position already IS the ordering, and a numeric z_index would just be a second,
+// possibly-inconsistent way to say the same thing.
+
 export const EDLSchema = z.object({
   version: z.number().int().nonnegative(),
   tracks: z.array(TrackSchema).default([]),
@@ -135,6 +144,25 @@ export const OperationSchema = z.discriminatedUnion("tool", [
   z.object({ tool: z.literal("apply_effect"), clip_id: z.string(), effect: EffectSchema }),
   z.object({ tool: z.literal("add_keyframe"), clip_id: z.string(), keyframe: KeyframeSchema }),
   z.object({ tool: z.literal("track_subject"), clip_id: z.string(), ref: SubjectTrackRefSchema }),
+  // ADR-018: without a way to create a new track, a second "video" track (needed for
+  // picture-in-picture / layered overlays) can never exist — add_clip_to_timeline requires an
+  // already-existing track_id and throws otherwise. track_id is caller-supplied (matching every
+  // other id in this schema, e.g. Clip.id) rather than server-generated, so the agent/UI can
+  // reference the track it just created in the same turn without a round-trip.
+  z.object({ tool: z.literal("add_track"), track_id: z.string(), kind: TrackSchema.shape.kind }),
+  // Moves an existing clip onto a different track (e.g. "send this clip to its own overlay
+  // layer for a picture-in-picture effect") without changing its timing/trim/effects — a second,
+  // narrower primitive alongside move_clip (which repositions *within* a track) rather than
+  // overloading move_clip with an optional track_id, matching this schema's existing pattern of
+  // one operation per distinct kind of change (e.g. trim_clip vs move_clip are already separate).
+  z.object({ tool: z.literal("move_clip_to_track"), clip_id: z.string(), track_id: z.string() }),
+  // Manual-editing essentials (ROADMAP.md): a caption/text clip could be ADDED
+  // (add_text_overlay) but never EDITED afterward — fixing a typo or rewording a caption meant
+  // remove_clip + add_text_overlay, discarding the clip's id and re-authoring its timing by
+  // hand. Narrow on purpose (text content only, not timing/style) — editing when/how long a
+  // caption shows is already trim_clip/move_clip's job; this is specifically "the words are
+  // wrong, fix the words."
+  z.object({ tool: z.literal("update_clip_text"), clip_id: z.string(), text: z.string() }),
 ]);
 export type Operation = z.infer<typeof OperationSchema>;
 
@@ -237,6 +265,30 @@ export function applyOperation(edl: EDL, op: Operation): EDL {
     case "track_subject": {
       const { clip } = findClip(next, op.clip_id);
       clip.subject_track = op.ref;
+      break;
+    }
+    case "add_track": {
+      if (next.tracks.some((t) => t.id === op.track_id)) {
+        throw new InvalidOperationError(`track id already exists: ${op.track_id}`);
+      }
+      next.tracks.push({ id: op.track_id, kind: op.kind, clips: [] });
+      break;
+    }
+    case "move_clip_to_track": {
+      const targetTrack = next.tracks.find((t) => t.id === op.track_id);
+      if (!targetTrack) throw new InvalidOperationError(`track not found: ${op.track_id}`);
+      const { track: sourceTrack, clip } = findClip(next, op.clip_id);
+      if (sourceTrack.id === targetTrack.id) break;
+      sourceTrack.clips = sourceTrack.clips.filter((c) => c.id !== op.clip_id);
+      targetTrack.clips.push(clip);
+      break;
+    }
+    case "update_clip_text": {
+      const { clip } = findClip(next, op.clip_id);
+      if (!clip.text) {
+        throw new InvalidOperationError(`clip ${op.clip_id} has no text overlay to update — use add_text_overlay to create one`);
+      }
+      clip.text = { ...clip.text, text: op.text };
       break;
     }
   }

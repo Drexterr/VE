@@ -1,22 +1,32 @@
 import { Router } from "express";
 import { config } from "../config/index.js";
 import { asyncHandler } from "../middleware/async-handler.js";
+import { requireAuth } from "../middleware/require-auth.js";
+import { requireProjectOwner } from "../middleware/require-project-owner.js";
 import { getPublishJob } from "../repositories/publish_jobs.js";
-import { getProject } from "../repositories/projects.js";
+import { InvalidTokenError, signOAuthState, verifyOAuthState } from "../services/auth/tokens.js";
 import { buildInstagramOAuthUrl, completeInstagramConnect, InstagramConnectError } from "../services/publish/connect.js";
 import { NotConnectedError, PublishRequestError, RateLimitExceededError, requestPublish } from "../services/publish/publish.js";
 
 export const publishRouter = Router();
 
-// Phase 4 / SRD §9: step 0 of Meta's OAuth flow — redirects to Meta's consent screen. This
-// project has no session/login system (see connect.ts's comment on `state`), so the initiating
-// user is passed explicitly rather than read from a session.
+// Phase 4 / SRD §9: step 0 of Meta's OAuth flow. Requires a real session now (requireAuth)
+// rather than trusting a `user_id` query param outright (ADR-017) — the initiating user comes
+// from the verified token, and `state` carries a *signed* reference back to them
+// (services/auth/tokens.ts's signOAuthState) so the callback below can't be tricked into
+// attaching a connection to someone else's account via a forged state value.
+//
+// Returns the target URL as JSON rather than a 302 — requireAuth needs the bearer token in an
+// Authorization header, which a plain `<a href>` browser navigation can't send, and the
+// alternative (a `?token=` query param) would put a bearer credential in the URL/browser
+// history/server logs, which this project's own data-handling posture rules out. The web app
+// fetches this with its normal authenticated request() helper, then does the top-level
+// navigation itself (`window.location.href = url`).
 publishRouter.get(
   "/auth/instagram/start",
+  requireAuth,
   asyncHandler(async (req, res) => {
-    const userId = req.query.user_id;
-    if (typeof userId !== "string" || !userId) return res.status(400).json({ error: "user_id is required" });
-    res.redirect(buildInstagramOAuthUrl(userId));
+    res.json({ url: buildInstagramOAuthUrl(signOAuthState(req.userId!)) });
   }),
 );
 
@@ -28,8 +38,18 @@ publishRouter.get(
       return res.status(400).json({ error: "code and state are required" });
     }
 
+    let userId: string;
     try {
-      await completeInstagramConnect({ code, userId: state });
+      userId = verifyOAuthState(state);
+    } catch (err) {
+      if (err instanceof InvalidTokenError) {
+        return res.redirect(`${config.webAppUrl}/?instagram_connect_error=${encodeURIComponent("invalid or expired oauth state")}`);
+      }
+      throw err;
+    }
+
+    try {
+      await completeInstagramConnect({ code, userId });
       res.redirect(`${config.webAppUrl}/?instagram_connected=1`);
     } catch (err) {
       if (err instanceof InstagramConnectError) {
@@ -42,13 +62,12 @@ publishRouter.get(
 
 publishRouter.post(
   "/projects/:projectId/renders/:renderId/publish",
+  requireAuth,
+  requireProjectOwner("projectId"),
   asyncHandler(async (req, res) => {
-    const project = await getProject(req.params.projectId);
-    if (!project) return res.status(404).json({ error: "project not found" });
-
     try {
       const publishJob = await requestPublish({
-        userId: project.user_id,
+        userId: req.project!.user_id,
         renderJobId: req.params.renderId,
         caption: typeof req.body?.caption === "string" ? req.body.caption : undefined,
       });
@@ -64,9 +83,13 @@ publishRouter.post(
 
 publishRouter.get(
   "/publish-jobs/:id",
+  requireAuth,
   asyncHandler(async (req, res) => {
     const job = await getPublishJob(req.params.id);
-    if (!job) return res.status(404).json({ error: "not found" });
+    // Same not-found-hides-existence posture as GET /renders/:id (ADR-017) — a publish_jobs row
+    // carries user_id directly (migrations/000005_publishing.sql), so no extra project lookup
+    // is needed to check ownership here.
+    if (!job || job.user_id !== req.userId) return res.status(404).json({ error: "not found" });
     res.json(job);
   }),
 );

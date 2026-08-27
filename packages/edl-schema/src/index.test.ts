@@ -129,4 +129,60 @@ describe("applyOperation", () => {
     });
     expect(next.tracks[0].clips[0].volume_envelope).toHaveLength(2);
   });
+
+  // ADR-018: multi-track compositing — a second "video" track can't exist without add_track,
+  // and a clip can't move onto it without move_clip_to_track.
+  it("add_track appends a new empty track of the given kind", () => {
+    const edl = edlWithTrack();
+    const next = applyOperation(edl, { tool: "add_track", track_id: "overlay-1", kind: "video" });
+    expect(next.tracks).toHaveLength(2);
+    expect(next.tracks[1]).toEqual({ id: "overlay-1", kind: "video", clips: [] });
+  });
+
+  it("add_track rejects a duplicate track id", () => {
+    const edl = edlWithTrack();
+    expect(() => applyOperation(edl, { tool: "add_track", track_id: "track-1", kind: "video" })).toThrow(InvalidOperationError);
+  });
+
+  it("move_clip_to_track relocates the clip and leaves its timing/trim untouched", () => {
+    let edl = edlWithTrack();
+    edl = applyOperation(edl, { tool: "add_clip_to_timeline", track_id: "track-1", clip: baseClip });
+    edl = applyOperation(edl, { tool: "add_track", track_id: "overlay-1", kind: "video" });
+    edl = applyOperation(edl, { tool: "move_clip_to_track", clip_id: "clip-1", track_id: "overlay-1" });
+
+    expect(edl.tracks[0].clips).toHaveLength(0); // gone from the original track
+    expect(edl.tracks[1].clips).toHaveLength(1);
+    const moved = edl.tracks[1].clips[0];
+    expect(moved.start_time_sec).toBe(baseClip.start_time_sec);
+    expect(moved.in_point_sec).toBe(baseClip.in_point_sec);
+    expect(moved.out_point_sec).toBe(baseClip.out_point_sec);
+  });
+
+  it("move_clip_to_track rejects an unknown target track", () => {
+    let edl = edlWithTrack();
+    edl = applyOperation(edl, { tool: "add_clip_to_timeline", track_id: "track-1", clip: baseClip });
+    expect(() => applyOperation(edl, { tool: "move_clip_to_track", clip_id: "clip-1", track_id: "no-such-track" })).toThrow(
+      InvalidOperationError,
+    );
+  });
+
+  // Manual-editing essentials: a caption/text clip could be added but never edited afterward.
+  it("update_clip_text changes an existing text overlay's content, keeping its style_preset", () => {
+    let edl = edlWithTrack();
+    edl = applyOperation(edl, {
+      tool: "add_text_overlay",
+      track_id: "track-1",
+      clip: { ...baseClip, id: "caption-1", media_id: null, text: { text: "helo world", style_preset: "bold_pop_on" } },
+    });
+    edl = applyOperation(edl, { tool: "update_clip_text", clip_id: "caption-1", text: "hello world" });
+
+    const updated = edl.tracks[0].clips[0];
+    expect(updated.text).toEqual({ text: "hello world", style_preset: "bold_pop_on" });
+  });
+
+  it("update_clip_text rejects a clip that has no text overlay to update", () => {
+    let edl = edlWithTrack();
+    edl = applyOperation(edl, { tool: "add_clip_to_timeline", track_id: "track-1", clip: baseClip }); // a video clip, no .text
+    expect(() => applyOperation(edl, { tool: "update_clip_text", clip_id: "clip-1", text: "x" })).toThrow(InvalidOperationError);
+  });
 });

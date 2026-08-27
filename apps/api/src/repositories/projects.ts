@@ -23,6 +23,14 @@ export async function getProject(id: string): Promise<ProjectRow | null> {
   return rows[0] ?? null;
 }
 
+export async function listProjects(userId: string): Promise<ProjectRow[]> {
+  const { rows } = await pool.query<ProjectRow>(
+    "SELECT id, user_id, name, current_edl_version_id FROM projects WHERE user_id = $1 ORDER BY updated_at DESC",
+    [userId],
+  );
+  return rows;
+}
+
 export async function setCurrentEdlVersion(projectId: string, edlVersionId: string): Promise<void> {
   await pool.query("UPDATE projects SET current_edl_version_id = $1, updated_at = now() WHERE id = $2", [
     edlVersionId,

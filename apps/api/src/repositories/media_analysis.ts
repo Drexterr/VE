@@ -8,11 +8,12 @@ export type MediaAnalysisRow = {
   tags: unknown;
   beats: unknown;
   faces: unknown;
+  waveform_peaks: unknown;
 };
 
 export async function getMediaAnalysis(mediaId: string): Promise<MediaAnalysisRow | null> {
   const { rows } = await pool.query<MediaAnalysisRow>(
-    "SELECT media_id, transcript, scenes, tags, beats, faces FROM media_analysis WHERE media_id = $1",
+    "SELECT media_id, transcript, scenes, tags, beats, faces, waveform_peaks FROM media_analysis WHERE media_id = $1",
     [mediaId],
   );
   return rows[0] ?? null;
@@ -26,6 +27,12 @@ export type MediaAnalysisInput = {
   beats?: unknown;
   faces?: unknown;
   duration_sec?: number;
+  // P0 preview/proxy pipeline: waveform_peaks is an analysis output (same shape as beats/faces
+  // — jsonb, ML-sidecar-produced); proxy_key/thumbnail_key are media-level artifacts (like
+  // storage_key) so they're written onto the `media` row below, not `media_analysis`.
+  waveform_peaks?: unknown;
+  proxy_key?: string | null;
+  thumbnail_key?: string | null;
 };
 
 export async function saveMediaAnalysis(input: MediaAnalysisInput): Promise<void> {
@@ -33,11 +40,11 @@ export async function saveMediaAnalysis(input: MediaAnalysisInput): Promise<void
   try {
     await client.query("BEGIN");
     await client.query(
-      `INSERT INTO media_analysis (media_id, transcript, scenes, tags, beats, faces)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO media_analysis (media_id, transcript, scenes, tags, beats, faces, waveform_peaks)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
        ON CONFLICT (media_id) DO UPDATE SET
          transcript = EXCLUDED.transcript, scenes = EXCLUDED.scenes, tags = EXCLUDED.tags,
-         beats = EXCLUDED.beats, faces = EXCLUDED.faces`,
+         beats = EXCLUDED.beats, faces = EXCLUDED.faces, waveform_peaks = EXCLUDED.waveform_peaks`,
       [
         input.media_id,
         toJsonb(input.transcript),
@@ -45,6 +52,7 @@ export async function saveMediaAnalysis(input: MediaAnalysisInput): Promise<void
         toJsonb(input.tags),
         toJsonb(input.beats),
         toJsonb(input.faces),
+        toJsonb(input.waveform_peaks),
       ],
     );
     // Real bug found while adding image-upload support: media.duration_sec was only ever set
@@ -54,10 +62,14 @@ export async function saveMediaAnalysis(input: MediaAnalysisInput): Promise<void
     // real one whenever a media had no detected scenes, which could trim a preset-built clip
     // past the end of the actual source. The ingest pipeline is the one place that knows the
     // real, ffprobe'd duration — write it back here now that analysis has completed.
-    await client.query("UPDATE media SET status = 'ready', duration_sec = COALESCE($2, duration_sec), updated_at = now() WHERE id = $1", [
-      input.media_id,
-      input.duration_sec ?? null,
-    ]);
+    await client.query(
+      `UPDATE media
+       SET status = 'ready', duration_sec = COALESCE($2, duration_sec),
+           proxy_key = COALESCE($3, proxy_key), thumbnail_key = COALESCE($4, thumbnail_key),
+           updated_at = now()
+       WHERE id = $1`,
+      [input.media_id, input.duration_sec ?? null, input.proxy_key ?? null, input.thumbnail_key ?? null],
+    );
     await client.query("COMMIT");
   } catch (err) {
     await client.query("ROLLBACK");

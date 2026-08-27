@@ -29,6 +29,11 @@ const TOOL_DESCRIPTIONS: Record<string, string> = {
     "Add a visual effect to a clip: freeze_frame (hold a moment), blur, vignette, split_screen, drop_shadow (text/caption clips only), or duotone (two-color grade). For a color grade preset by name, use apply_color_grade instead; for chroma key, use apply_chroma_key.",
   add_keyframe: "Add a single animation keyframe (position/scale/rotation/opacity) to a clip at a given time.",
   track_subject: "Lock a clip's zoom/crop target to a previously detected face or object track so it follows the subject.",
+  add_track:
+    "Create a new empty track. A second 'video' track is how to build picture-in-picture or a layered overlay: clips on it are composited on top of the base video track at their own timing, positioned/scaled via keyframes.",
+  move_clip_to_track:
+    "Move an existing clip onto a different track without changing its timing or trim. Use this to send a clip to a new 'video' track (from add_track) to make it an overlay layer instead of part of the main sequence.",
+  update_clip_text: "Change an existing text/caption clip's displayed text without touching its timing, position, or style. Use add_text_overlay to create a new one instead.",
 };
 
 export type AgentTool = {

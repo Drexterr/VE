@@ -1,6 +1,6 @@
 import type { Effect } from "@reels/edl-schema";
 import { describe, expect, it } from "vitest";
-import { averageSpeed, buildEffectFilters, resolveLutFilter } from "./effects.js";
+import { buildEffectFilters, buildSpeedRampSegments, resolveLutFilter, totalRampedDurationSec } from "./effects.js";
 
 describe("resolveLutFilter", () => {
   it("resolves a known preset id to its filter string", () => {
@@ -12,13 +12,73 @@ describe("resolveLutFilter", () => {
   });
 });
 
-describe("averageSpeed", () => {
-  it("returns 1 (no-op) for an empty curve", () => {
-    expect(averageSpeed([])).toBe(1);
+// ADR-022: replaced averageSpeed's single flattened factor with real segment-level ramping.
+describe("buildSpeedRampSegments", () => {
+  it("returns a single speed-1 segment for an empty curve (no-op)", () => {
+    expect(buildSpeedRampSegments([], 5)).toEqual([{ startSec: 0, endSec: 5, speed: 1 }]);
   });
 
-  it("averages a multi-point curve", () => {
-    expect(averageSpeed([{ time_sec: 0, speed: 0.5 }, { time_sec: 1, speed: 1.5 }])).toBe(1);
+  it("a curve spanning the whole clip produces one segment per breakpoint pair, not a flattened average", () => {
+    const segments = buildSpeedRampSegments(
+      [
+        { time_sec: 0, speed: 0.5 },
+        { time_sec: 2, speed: 2 },
+        { time_sec: 4, speed: 0.5 },
+      ],
+      4,
+    );
+    expect(segments).toHaveLength(2);
+    expect(segments[0]).toEqual({ startSec: 0, endSec: 2, speed: 1.25 }); // avg(0.5, 2)
+    expect(segments[1]).toEqual({ startSec: 2, endSec: 4, speed: 1.25 }); // avg(2, 0.5)
+  });
+
+  it("extends the first point backward to 0 and the last point forward to clipDurationSec when the curve doesn't already cover the whole clip", () => {
+    const segments = buildSpeedRampSegments([{ time_sec: 1, speed: 2 }], 3);
+    expect(segments).toEqual([
+      { startSec: 0, endSec: 1, speed: 2 },
+      { startSec: 1, endSec: 3, speed: 2 },
+    ]);
+  });
+
+  it("sorts an out-of-order curve before building segments", () => {
+    const segments = buildSpeedRampSegments(
+      [
+        { time_sec: 2, speed: 2 },
+        { time_sec: 0, speed: 1 },
+      ],
+      2,
+    );
+    expect(segments).toEqual([{ startSec: 0, endSec: 2, speed: 1.5 }]);
+  });
+
+  it("clamps segment speed to the supported 0.25..4 range", () => {
+    const segments = buildSpeedRampSegments(
+      [
+        { time_sec: 0, speed: 0.01 },
+        { time_sec: 1, speed: 0.01 },
+      ],
+      1,
+    );
+    expect(segments[0].speed).toBe(0.25);
+  });
+});
+
+describe("totalRampedDurationSec", () => {
+  it("equals the original duration when every segment plays at speed 1", () => {
+    expect(totalRampedDurationSec([{ startSec: 0, endSec: 4, speed: 1 }])).toBe(4);
+  });
+
+  it("halves the duration for a whole-clip 2x speed-up", () => {
+    expect(totalRampedDurationSec([{ startSec: 0, endSec: 4, speed: 2 }])).toBe(2);
+  });
+
+  it("sums per-segment output durations for a multi-segment ramp", () => {
+    // [0,2) at 2x -> 1s output; [2,4) at 0.5x -> 4s output; total 5s from a 4s source clip.
+    const total = totalRampedDurationSec([
+      { startSec: 0, endSec: 2, speed: 2 },
+      { startSec: 2, endSec: 4, speed: 0.5 },
+    ]);
+    expect(total).toBe(5);
   });
 });
 

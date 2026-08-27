@@ -50,11 +50,14 @@ Web
   │
   │   [ML sidecar consumes `ingest` job]
   │     → download media from storage
+  │     → codec/frame-rate normalization if non-canonical (ADR-025) — overwrites the
+  │       same storage key in place, before anything below touches the file
   │     → faster-whisper transcription (word-level timestamps)
   │     → PySceneDetect shot/scene boundaries
   │     → visual tagging (talking head / action / b-roll / static)
   │     → librosa beat/tempo grid if audio track present
   │     → face/object detection + IOU tracking (subject positions per frame range)
+  │     → proxy video + thumbnail + waveform peaks (ADR-019, preview/proxy pipeline)
   │     → POST /media/:id/analysis (structured JSON) → api: UPDATE media status=ready
   │
   ├─ GET /media/:id (poll until status=ready)
@@ -131,13 +134,15 @@ apps/api/src/
       compile.ts  ffmpeg.ts
     presets/                     # data-driven preset library (NFR-7)
     reference/                   # Phase 3 structural extraction orchestration
+    auth/                        # password hashing, JWT issuance/verification (ADR-017)
     credits.ts                   # cost tracking / ledger (NFR-2)
   repositories/                  # Postgres queries (pg / drizzle), no business logic
   queue/                         # BullMQ producers + queue names
   workers/
     render-worker.ts             # consumes `render` queue
     ingest-callback.ts           # receives ML sidecar analysis callback
-  middleware/                    # auth, error formatting, request logging
+  middleware/                    # requireAuth, requireProjectOwner, requireInternalService
+                                  # (ADR-017), error formatting, request logging
   models/                        # zod schemas / types shared with the EDL package
 
 packages/edl-schema/             # EDL type + zod schema, imported by api AND web
@@ -151,6 +156,7 @@ services/ml/
     beats.py                     # librosa
     vision_tags.py               # talking-head / action / b-roll / static classifier
     faces.py                     # mediapipe/insightface detection + simple tracker
+    proxy.py                     # ADR-019: low-res proxy, thumbnail, waveform peaks
     reference_structure.py       # Phase 3
   queue/                         # Redis consumer for `ingest` / `reference-analysis` jobs
   callback.py                    # POSTs results back to apps/api
@@ -242,9 +248,47 @@ clip trims/concat, transitions, text/caption burn-in, color grade LUTs, keyframe
 (zoom/pan/rotate/opacity), chroma key, speed ramps, and final encode to Reels spec (9:16,
 correct bitrate, duration limits per §8).
 
+**Multi-track video compositing (ADR-018).** An EDL's `tracks` array can hold more than one
+`"video"`-kind track; array order among them is z-order. The first is the base layer (sequential
+concat, unchanged since Phase 0). Every video track after it is a time-positioned overlay layer,
+each of its clips composited onto the accumulated base video at its own `start_time_sec` window
+via ffmpeg's `overlay` filter — picture-in-picture if the clip carries position/scale keyframes,
+a full-frame cutaway/insert otherwise. `add_track`/`move_clip_to_track` (Operations) are how a
+second video track gets created and populated at all.
+
+**`track_subject` (FR-13, ADR-021).** A clip's `subject_track` (a reference into
+`media_analysis.faces`) converts into synthesized `position_x`/`position_y`/`scale` keyframes
+(`services/render/subject-track.ts`) before the clip reaches the same keyframe-driven compositing
+above — a pixel-accurate pan/zoom that keeps the referenced face centered, computed from the
+source media's real dimensions (`ffprobe.ts`'s `probeDimensions`, resolved in `render-worker.ts`).
+
+**Speed ramps (ADR-022).** A clip's `speed_ramp` curve compiles into real constant-rate segments
+at each curve breakpoint (`effects.ts`'s `buildSpeedRampSegments`), not one flattened average
+factor — each segment independently trimmed/re-timed/concatenated back together
+(`compile.ts`'s `applySpeedRampSegments`). A ramped clip's *actual* output duration (not its
+pre-ramp trim length) is what feeds the transition chain, overlay time-windows, and background
+duration everywhere downstream.
+
 `apply_ai_background_removal` (FR-15) is the one render step that isn't a pure FFmpeg filter —
 it calls a segmentation/matting model (GPU) before compositing. Scoped and costed separately
 per ADR-009; do not let it block the FFmpeg-only render path for everything else.
+
+**Media normalization (ADR-025).** Codec/frame-rate normalization happens at ingest
+(`services/ml/pipelines/normalize.py`, overwrites `media.storage_key` in place — the render
+engine never needs to know a source was transcoded). The render engine's own half is an explicit
+constant output frame rate (`compile.ts`'s `OUTPUT_FPS = 30`, a bare `-r 30` on the final encode)
+— the fix for a project mixing clips whose source media legitimately has different frame rates,
+which ingest-time per-source normalization deliberately doesn't force into one rate. Loudness
+normalization is not yet built (see ADR-025's "Not done").
+
+**Render lifecycle (ADR-024).** The actual render logic lives in `workers/process-render-job.ts`
+(`render-worker.ts` is just the BullMQ `Worker` wiring around it) — cooperative cancellation
+(`render_jobs.cancel_requested`, checked at every stage boundary and polled during the ffmpeg
+step, aborting the child process via `AbortSignal`), stage-based progress, and BullMQ retries
+(3 attempts, exponential backoff) that can never double-charge because credits are debited once
+at job-creation time, never inside the worker. `services/render/lifecycle.ts`'s
+`finalizeRenderJob` is the single path to a refunded terminal state (cancelled, or a final-attempt
+failure), guarded by `render_jobs.refunded_at` so it can never double-refund.
 
 ---
 
@@ -272,6 +316,8 @@ media
   duration_sec FLOAT
   status media_status                  -- ENUM: pending | processing | ready | failed
   error_msg TEXT
+  proxy_key TEXT                       -- ADR-019: low-res, aspect-preserving proxy (nullable until ingest completes)
+  thumbnail_key TEXT                   -- ADR-019: single-frame thumbnail
   created_at, updated_at TIMESTAMPTZ
 
 media_analysis                          -- 1:1 with media
@@ -282,6 +328,7 @@ media_analysis                          -- 1:1 with media
   tags JSONB                           -- [{start_sec, end_sec, tag}] talking_head|action|b_roll|static
   beats JSONB                          -- [{time_sec}], tempo_bpm FLOAT, NULL if no audio
   faces JSONB                          -- [{track_id, frames: [{time_sec, bbox}]}]
+  waveform_peaks JSONB                 -- ADR-019: [peak0..peakN], normalized 0..1, NULL if no audio
   created_at TIMESTAMPTZ
 
 edl_versions                            -- append-only
@@ -312,10 +359,14 @@ render_jobs
   id UUID PK
   project_id UUID FK → projects
   edl_version_id UUID FK → edl_versions
-  status render_status                 -- ENUM: queued | processing | completed | failed
+  status render_status                 -- ENUM: queued | processing | completed | failed | cancelled (ADR-024)
   export_settings JSONB
   output_key TEXT NULL
   error_msg TEXT
+  progress INT                         -- ADR-024: stage-based (0/15/35/45/90/100), not true ffmpeg percent
+  stage TEXT NULL                      -- ADR-024: downloading_media | preparing | encoding | uploading
+  cancel_requested BOOLEAN             -- ADR-024: worker polls this cooperatively, doesn't kill from outside
+  refunded_at TIMESTAMPTZ NULL         -- ADR-024: exactly-once refund guard (cancel or final-attempt failure)
   created_at, updated_at TIMESTAMPTZ
 
 reference_profiles                      -- Phase 3 — structure only, no source media (ADR-002)
@@ -338,10 +389,67 @@ credits_ledger                          -- NFR-2, every debit traceable to what 
   id UUID PK
   user_id UUID FK → users
   delta INT                            -- negative = spend
-  reason TEXT                          -- 'render' | 'agent_turn' | 'ai_cutout' | 'grant'
+  reason TEXT                          -- 'render' | 'agent_turn' | 'ai_cutout' | 'grant' | 'render_refund' (ADR-024)
   ref_id UUID NULL                     -- render_jobs.id / edl_operations.id, etc.
   created_at TIMESTAMPTZ
+
+personal_access_tokens                  -- ADR-026, PAT authentication for MCP clients
+  id UUID PK
+  user_id UUID FK → users
+  token_hash TEXT UNIQUE NOT NULL      -- SHA-256 hash of pat_... secret
+  label TEXT NOT NULL                  -- e.g. 'Claude Desktop'
+  created_at TIMESTAMPTZ
+  last_used_at TIMESTAMPTZ NULL
+  expires_at TIMESTAMPTZ NULL
+  revoked_at TIMESTAMPTZ NULL
 ```
+
+---
+
+## Model Context Protocol (MCP) Architecture (ADR-026)
+
+`apps/mcp-server` allows Claude Desktop and Claude Code to drive the design editor directly via the Model Context Protocol over `stdio`, utilizing the user's Claude subscription (no `ANTHROPIC_API_KEY` required by the backend).
+
+```text
+                    ┌─────────────────┐
+                    │   Manual UI     │
+                    └────────┬────────┘
+                             │
+                             ▼
+                    PATCH /projects/:id/edl
+                             │
+                    ┌────────┴────────┐
+                    │ EDL Validation  │
+                    │ Authorization   │
+                    │ Persistence     │
+                    │ Audit Trail     │
+                    └────────┬────────┘
+                             │
+                             ▼
+                         Database
+
+
+                    ┌─────────────────┐
+                    │ In-house Agent  │
+                    └────────┬────────┘
+                             │
+                             ▼
+                    Same mutation path
+
+
+                    ┌─────────────────┐
+                    │ Claude Desktop  │
+                    │   via MCP       │
+                    └────────┬────────┘
+                             │
+                             ▼
+                       MCP Server
+                             │
+                             ▼
+                    Same mutation path
+```
+
+MCP is a **third caller** on the exact same `PATCH /projects/:id/edl` -> `performOperation` -> `commitEDLVersion` validation and persistence pipeline. Every mutating tool strictly requires `reasoning` and logs operations under `actor: 'mcp'`.
 
 ---
 
@@ -375,6 +483,7 @@ applies to therapy session time limits (that project's ADR-012).
 | Storage | MinIO (Docker) | Cloudflare R2 / S3 |
 | ASR | faster-whisper, local CPU/GPU | faster-whisper on GPU workers, or Whisper API |
 | Agent LLM | Anthropic Claude API (real calls; stub mode available via `STUB_AGENT=true`) | Anthropic Claude API |
+| External Claude (MCP) | Local MCP server (`apps/mcp-server`) via stdio, PAT authenticated | Same |
 | Render | FFmpeg locally, single worker | FFmpeg worker pool, horizontally scaled |
 | Job queue | Redis (Docker) | Managed Redis |
 | Publishing | Disabled (Phase 4 not built yet) | Meta Graph API, post App Review |
@@ -385,3 +494,4 @@ applies to therapy session time limits (that project's ADR-012).
 *This document describes the target architecture derived from `ai-video-editor-SRD.md`. Update
 it as implementation decisions diverge from the design — see DECISIONS.md for the "why" behind
 anything that looks non-obvious.*
+

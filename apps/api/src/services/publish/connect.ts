@@ -14,19 +14,20 @@ const OAUTH_SCOPES = [
   "pages_read_engagement",
 ].join(",");
 
-/** Builds the URL to redirect the user to for Meta's consent screen (step 0 of SRD §9's flow). */
-export function buildInstagramOAuthUrl(userId: string): string {
+/**
+ * Builds the URL to redirect the user to for Meta's consent screen (step 0 of SRD §9's flow).
+ * `state` must already be a signed token (services/auth/tokens.ts's signOAuthState) naming the
+ * initiating user — the callback verifies that signature (ADR-017) rather than trusting a raw
+ * user id round-tripped through the query string, which would let anyone attach an Instagram
+ * connection to an arbitrary account by forging `state`.
+ */
+export function buildInstagramOAuthUrl(state: string): string {
   const url = new URL("https://www.facebook.com/v19.0/dialog/oauth");
   url.searchParams.set("client_id", config.metaAppId);
   url.searchParams.set("redirect_uri", config.metaOAuthRedirectUri);
   url.searchParams.set("scope", OAUTH_SCOPES);
   url.searchParams.set("response_type", "code");
-  // `state` carries the initiating user_id so the callback (which has no session to read it
-  // from — this project has no login system at all, per its dev_user_id/localStorage
-  // convention elsewhere) knows which local account to attach the connection to. This is a
-  // simplification consistent with the rest of the project's auth posture, not a
-  // production-grade CSRF-state token.
-  url.searchParams.set("state", userId);
+  url.searchParams.set("state", state);
   return url.toString();
 }
 

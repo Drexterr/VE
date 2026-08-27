@@ -349,3 +349,731 @@ reference-analysis clients (ADR-014's neighbor decisions) extends cleanly here.
 **Do not:** Make `StubInstagramClient.getContainerStatus` return `FINISHED` on the first call —
 that would silently stop testing the polling loop at all. Do not add a GPU code path for AI
 cutout without a real GPU environment to verify it against.
+
+---
+
+## ADR-017: Bearer-JWT Auth + Server-Verified Project Ownership on Every Route
+
+**Decision:** Every route that reads or mutates project-scoped data now requires a verified
+`Authorization: Bearer <jwt>` (`middleware/require-auth.ts`) and, for anything naming a
+`project_id`/`projectId`, a server-side ownership check against `req.userId`
+(`middleware/require-project-owner.ts` for the common `:projectId`-in-path shape; a handful of
+routes — `media.ts`, `presets.ts`'s apply, `renders.ts`'s `GET /renders/:id`,
+`publish.ts`'s `GET /publish-jobs/:id` — carry the id in the body/query instead or one hop
+removed (a media/render/publish-job row's ownership is transitive through its project), and do
+the same 404-then-403 check inline). This closes what was previously the project's biggest
+production blocker: `POST /projects` trusted a client-supplied `user_id` outright, and no route
+anywhere checked that the caller actually owned the `project_id` in the URL — any authenticated-
+sounding request against any project id worked, full stop.
+
+Password hashing is `bcryptjs` (`services/auth/password.ts`), not the native `bcrypt` package —
+pure JS, so installing it doesn't need a native build toolchain, which matters on a plain
+Windows dev box with no build tools set up. Sessions are a signed JWT
+(`services/auth/tokens.ts`), not a server-side session store — this API has no existing
+Redis-session or sticky-routing infrastructure, and BullMQ/Redis is already reserved for job
+queues (ADR-007), so a stateless token avoids adding a second use for Redis just for this.
+
+The Instagram OAuth `state` param (`services/publish/connect.ts`) used to carry a **raw,
+unsigned `user_id`** — `GET /auth/instagram/callback?state=<any user id>` would attach the
+resulting Instagram connection to whatever account `state` named, with zero verification that
+the request was ever part of a flow that user actually started. `state` is now a short-lived
+(10 min), separately-keyed signed token (`signOAuthState`/`verifyOAuthState`) — separate signing
+key from the session JWT so a leaked OAuth-state token can't be replayed as a login session, and
+vice versa.
+
+The ML sidecar's callbacks (`POST /media/:id/analysis`, `POST /media/:id/failed`,
+`POST /internal/cutouts/:id/ready`, `POST /internal/cutouts/:id/failed`) and
+`GET /internal/metrics/queues` are not user requests at all — gated behind a separate shared
+secret (`middleware/require-internal-service.ts`, `X-Internal-Token`) rather than a user JWT,
+since the ML sidecar has no per-user identity to present. Previously these had **no
+verification of any kind** — any caller could POST fabricated transcript/scene/matte data onto
+an arbitrary user's media, or falsely mark it failed.
+
+**Why:** `ARCHITECTURE.md`'s own directory sketch already named a `middleware/` folder as "auth,
+error formatting, request logging" from early on — the gap was real, documented as intended
+structure, and just never built (`users.password_hash` existed in the schema since
+`000001_init.sql`; `seed-dev-user.ts` filled it with the literal string `'dev'`). Closing it is
+a cross-cutting security fix to existing routes, not a new product feature reaching ahead of
+`ROADMAP.md`'s phase order (CLAUDE.md's phase-order rule is about not building later-phase
+*features* early, e.g. reference-video replication before its Phase 3 legal sign-off — it was
+never meant to justify shipping every other phase's routes with no access control).
+
+**Do not:** Add a new project-scoped route without either mounting `requireProjectOwner` on it
+or writing the equivalent inline ownership check — an unauthenticated or cross-account route is
+exactly the class of bug this ADR exists to prevent from recurring. Do not reuse `jwtSecret` for
+`oauthStateSecret` (or vice versa) — they're deliberately separate keys. Do not let
+`JWT_SECRET`/`OAUTH_STATE_SECRET`/`INTERNAL_API_TOKEN` fall back to their dev defaults outside
+local dev — `config/index.ts` already refuses to boot without real values when
+`NODE_ENV=production`; don't weaken that check.
+
+---
+
+## ADR-018: Real Multi-Track Video Compositing — Array Order Is Z-Order, Overlay via Time-Windowed `overlay=`
+
+**Decision:** `compile.ts` previously read `edl.tracks.find(t => t.kind === "video")` — exactly
+one video track, chosen arbitrarily (whichever came first), every other video track on the EDL
+silently ignored. This was the second production-blocking P0 gap from the same review pass that
+produced ADR-017: "the renderer explicitly processes one sequential video track and ignores
+overlap timing... blocks picture-in-picture, split screen, media-backed cutout backgrounds, and
+proper layered edits."
+
+The fix: `edl.tracks.filter(t => t.kind === "video")` — the **first** video track is still the
+base layer, compiled exactly as before (sequential concat + `add_transition` crossfades,
+untouched). **Every video track after it is an overlay layer**, and array order among video
+tracks *is* z-order (not a new numeric `z_index` field — the array position already encodes it;
+a second field would just be a second, possibly-inconsistent way to say the same thing). Each
+overlay clip is decoded/effected through the exact same per-clip pipeline a base-track clip uses
+(refactored out as `renderClipCore`, shared by both), then composited onto the *accumulated*
+base video (not a solid background) via ffmpeg's `overlay` filter, gated to its own
+`[start_time_sec, start_time_sec + duration)` window with `enable='between(t,...)'`. Getting that
+window to line up requires shifting the overlay clip's own decoded stream onto the base track's
+clock first (`setpts=PTS-STARTPTS+start_time_sec/TB`) — without it, the overlay's content starts
+playing from local t=0 the instant the whole render starts, regardless of where its `enable` gate
+says it should appear.
+
+An overlay clip with position/scale keyframes becomes a real picture-in-picture (the same
+keyframe-driven transform a single canvas-composited clip already had, from Phase 2 — this reuses
+`compositeOntoBackground`, generalized to take *any* background label, not just a freshly-emitted
+solid `color=...` source); an overlay clip with no keyframes fills the frame during its window,
+functioning as a full-frame cutaway/insert. A chroma-keyed or AI-cutout-matted clip on an overlay
+track shows the base track through its keyed-out area once composited — real "media-backed
+background" behavior, achieved as an emergent property of the general compositing mechanism now
+existing, not by wiring up `AICutoutSettings.background_source: "media"`'s still-unspecified "which
+clip" reference (that schema gap is unchanged — see `resolveBackgroundColor`'s comment; same for
+`split_screen`, per ADR-015's original deferral).
+
+Two new `Operation` variants were required to make this reachable at all (ADR-001: nothing should
+exist that isn't reachable through a validated tool call) — a project starts with exactly one
+video track and no operation could ever create another: `add_track(track_id, kind)` and
+`move_clip_to_track(clip_id, track_id)`. Both are auto-exposed to the agent for free (ADR-014).
+
+**Bugs found and fixed while building this** (both would have made every real overlay-track
+render fail, even though `compile.ts`'s own filtergraph was correct):
+1. `workers/render-worker.ts` resolved media/matte downloads via `edl.tracks.find(t => t.kind ===
+   "video")` too — an overlay track's clips would reach `compileEDL` with no local media path
+   resolved at all. Extracted the resolution logic into pure, unit-tested functions
+   (`workers/render-worker-media.ts`) rather than leaving it inline and untested inside a
+   BullMQ worker callback.
+2. The original `compositeOntoBackground` refactor leaked `shortest=1` into the keyframe/PIP
+   overlay branch, which never had it before — harmless for the original single-canvas case
+   (both inputs already share one duration) but a real regression from documented pre-ADR-018
+   behavior, caught by re-running the untouched `compile.test.ts` suite before touching it.
+
+**Verified live**: `compile.test.ts`'s filtergraph-shape assertions (matching this file's own
+established Priority-4 pattern — pure string checks, no real ffmpeg) prove the *intended* graph;
+`scripts/verify-multitrack-render.ts` (new, mirrors `load-test-renders.ts`'s "a script, not a
+vitest suite, because it shells out to real ffmpeg" precedent) proves the graph ffmpeg actually
+*executes* is correct — two solid-color fixture clips, a blue PIP positioned via keyframes over a
+red base, real `ffmpeg`+`ffprobe` pixel sampling at three timestamps confirming the overlay is
+absent before/after its window and present, in the right box, only during it.
+
+**Why:** The render compiler is the one place an EDL's structure has to become actual pixels —
+every other layer (schema, agent tools, manual UI) can describe overlapping tracks perfectly well
+already (`start_time_sec` has existed since Phase 0), but none of it mattered without a compiler
+that reads it. Reusing `compositeOntoBackground`'s existing keyframe-transform logic (rather than
+inventing a second transform pipeline for "the overlay case") keeps single-clip canvas
+compositing and multi-track overlay compositing as one mechanism with two call sites, not two
+mechanisms that could drift apart.
+
+**Do not:** Add a numeric `z_index` field to `Track` — array order already is z-order; introducing
+both would let them disagree. Do not wire up `AICutoutSettings.background_source: "media"` or
+`split_screen`'s `layout` by guessing a "which other clip" convention — that's still an
+undefined schema decision (ADR-015), not a rendering one; get a real schema field for it first.
+Do not let the base track's own `start_time_sec`/gap handling change as a side effect of touching
+this — that was deliberately left alone; ADR-018 is about compositing *across* tracks, not about
+changing how the single base track's own sequencing works.
+
+---
+
+## ADR-019: Preview/Proxy Pipeline — Generated at Ingest, Not On-Demand
+
+**Decision:** "Editing currently requires a rendered preview/final" was the third P0 gap from the
+same review pass as ADR-017/018 — every iteration on an edit meant waiting for a real render
+through `compile.ts`, even just to look at a clip's raw footage. The fix generates three preview
+artifacts once, at ingest time (`services/ml/job_queue/consumer.py`, same place ASR/scenes/beats/
+faces already run), not on-demand per request:
+
+1. **Proxy video** (`pipelines/proxy.py`'s `generate_proxy`) — a fast `ultrafast`/`crf=30`
+   transcode capped at 480px on its longest side, **preserving the source's own aspect ratio**.
+   This is a deliberate distinction from `compile.ts`'s render output, which always targets the
+   9:16 Reels canvas — a proxy previews the *original footage a clip was cut from*, not the
+   edited composition; there is no "proxy of the edit," only of each source media item.
+2. **Thumbnail** — a single frame, 10% into the clip (capped at 1s) rather than frame 0, which is
+   sometimes a black/fade-in frame in real footage.
+3. **Waveform peaks** — one normalized max-amplitude value per bucket (200 buckets across the
+   whole clip, `WAVEFORM_BUCKET_COUNT`), computed via `librosa` (already a dependency, from
+   `pipelines/beats.py`) rather than pulling in a second audio library. `None` (not an empty
+   list) for video with no audio track — mirrors `detect_beats`'s existing `has_audio` contract,
+   the same "a real absence, not a result a UI might render as a flat line and mistake for
+   silence" reasoning.
+
+`proxy_key`/`thumbnail_key` land on the `media` row (media-level artifacts, like `storage_key`);
+`waveform_peaks` lands on `media_analysis` (an analysis output, like `beats`/`faces` —
+`migrations/000009_media_previews.sql`). The API never hands back raw storage keys — the bucket
+is private (`storage.ts`'s own existing comment) — so `GET /media/:id` and `GET /media` presign
+`proxy_url`/`thumbnail_url` the same way `GET /renders/:id` already presigns `download_url`.
+
+**Web UI**: `components/timeline/PreviewPlayer.tsx` plays the selected clip's proxy, its position
+kept in sync with the timeline's playhead (one-directional: dragging the ruler seeks the player;
+playing the video does *not* drive the outer playhead — see the component's own comment on why a
+full seamless-across-clips virtual-timeline transport, the way a real NLE plays through cuts, is
+a materially bigger client-side compositing problem left out of scope here rather than half-built).
+Clip blocks in `Timeline.tsx` now render actual waveform bars (`geometry.ts`'s
+`sliceWaveformPeaks`, pure and unit-tested — resamples the relevant trimmed slice of a media
+item's full-duration peaks array to a fixed bar count) instead of a flat color block. The media
+list shows real thumbnails instead of a generic file-type icon.
+
+**Why generate at ingest, not on-demand:** the ingest consumer already downloads the source
+locally and runs several ffmpeg-adjacent pipelines against it (`image_to_video.py`'s conversion,
+`ffprobe.py`'s duration probe) — generating proxy/thumbnail/waveform there is a marginal cost
+against a file already on local disk, versus an on-demand endpoint that would need to re-download
+the source (or keep local disk state around) on every request. It also means the *first* time a
+user opens a clip, the preview is already there — no additional wait beyond the ingest that was
+already happening.
+
+**Verified live**: `services/ml/tests/test_proxy.py` (real ffmpeg/librosa against checked-in
+fixtures — proxy dimensions, thumbnail validity, waveform normalization, the `has_audio=False`
+contract) and `apps/web/components/timeline/geometry.test.ts` (pure resampling-math tests for
+`sliceWaveformPeaks`) cover the pieces in isolation. End-to-end: a real 3s test video (with audio)
+pushed through the actual presign → PUT → `POST /media` → ingest-queue → consumer → callback path
+against a live Postgres/Redis/MinIO stack reached `status: "ready"` with `duration_sec: 3`,
+`waveform_peaks` (201 real values), and both `proxy_url`/`thumbnail_url` independently fetched
+(200, real byte counts) — not just non-null strings in a response body.
+
+**Do not:** Generate proxy/thumbnail/waveform on-demand per request instead of at ingest — that
+reintroduces the "wait for processing before you can see anything" problem this exists to solve.
+Do not make `PreviewPlayer` try to drive the outer timeline playhead from video playback without
+first reading its own comment on why that was deliberately left one-directional (feedback-loop
+risk between the playhead-sync effect and the video's own `timeupdate`, untested and unverifiable
+without live browser interaction in this pass). Do not assume `waveform_peaks`' bucket count maps
+1:1 to the source's raw sample rate — it's a fixed downsample (`WAVEFORM_BUCKET_COUNT`), a
+peak-file-style representation, not a re-derivable exact waveform.
+
+---
+
+## ADR-020: Real Visual Tagging — Motion + Face Heuristic Per Scene, Wired Into the Agent's Prompt
+
+**Decision:** `vision_tags.py` was a stub — every clip got tagged `"b_roll"` for its entire
+duration regardless of content, and (worse, discovered while fixing it) `apps/api`'s
+`buildUserPrompt` (`services/agent/prompts.ts`) never even read the `tags` field at all. The
+agent had zero visual-content signal beyond scene boundaries and a transcript. Two fixes, one
+ADR, because the second is what makes the first actually matter:
+
+1. **A real per-scene classifier**, not a placeholder. `tag_segments` now takes the already-
+   detected scene list (`scenes.py`) and the already-detected face tracks (`faces.py`) as input —
+   classifying each real shot boundary, not an arbitrary fixed window, and reusing face
+   detections rather than a second expensive detection pass. Two signals: face dominance (a
+   large-enough face present for at least half the scene's sampled timestamps —
+   `_FACE_AREA_THRESHOLD`/`_FACE_PRESENCE_FRACTION_THRESHOLD`) and a motion score (mean grayscale
+   frame-difference between sampled frames, downscaled to 64×64 for speed — a cheap,
+   dependency-free stand-in for optical flow). Face present → `talking_head` (checked first: a
+   real person talking to camera can have very little motion, so motion shouldn't override a
+   confident face signal). No face: high motion → `action`, near-zero motion → `static`,
+   otherwise → `b_roll` (the same name the stub always returned, now an actual middle bucket
+   instead of the only possible answer).
+
+   Deliberately a heuristic, not a CLIP/ML classifier — the stub's own docstring named both as
+   options, and this codebase already prefers "a real, working heuristic beats an unshipped
+   ideal" where a cheap signal captures the gap reasonably well (`compile.ts`'s speed-ramp
+   average-factor approximation is the same kind of call). Thresholds are calibrated against
+   real measured values on `tests/fixtures` (see `vision_tags.py`'s own threshold comment for the
+   numbers), not guessed — two new fixtures (`moderate_motion.mp4`, `high_motion.mp4`) were added
+   because no existing fixture naturally covered the "some motion, no face" and "lots of motion"
+   bands.
+
+2. **`buildUserPrompt` now reads `tags`** and includes a `visual content per scene: [0-4s:
+   talking_head], [4-10s: action]` line per media item — or an explicit "not yet classified"
+   line, never a silently-omitted field, matching the honesty pattern the rest of this file
+   already tags/beats/faces summaries follow.
+
+**Verified live**: `services/ml/tests/test_vision_tags.py` (real classification against real
+fixtures, including a same-clip-different-fake-face-window test proving two scenes on one clip
+get two different tags — the exact regression this exists to fix) and
+`apps/api/src/services/agent/prompts.test.ts` (proves the built prompt string actually contains
+the tags, not just that the field is stored). End-to-end: a real two-scene video (a static red
+half, a continuously-changing mandelbrot half) pushed through the actual ingest pipeline against
+a live Postgres/Redis/MinIO stack produced `[{"tag": "static", ...}, {"tag": "action", ...}]` —
+matching the real detected scene boundaries exactly, not a uniform `"b_roll"` across both.
+
+**Why:** A signal that's computed but never reaches the agent's context is functionally the same
+as not having it — fixing only the classifier (part 1) without also fixing the prompt (part 2)
+would have shipped a real classifier that still couldn't influence a single editing decision,
+the same class of gap ADR-015's `apply_effect` closed for effects that compiled but had no tool
+call able to add them, and ADR-016/018's neighbor "validated and applied but no path to actually
+affect the output" bugs.
+
+**Do not:** Swap in a CLIP-based classifier without re-deriving the motion/face thresholds this
+ADR calibrated — they're tuned to this specific heuristic's frame-diff metric, not general-purpose
+constants. Do not classify by fixed time windows instead of detected scenes — a tag is only
+useful to the agent if it corresponds to an actual shot the agent could reference by boundary.
+Do not let `buildUserPrompt` silently drop the tags line again if a future refactor touches that
+function — the whole point of this ADR is that a stored-but-unread signal is worthless.
+
+---
+
+## ADR-021: `track_subject` Actually Renders — Face Track Converted to Pan/Zoom Keyframes
+
+**Decision:** `track_subject` validated and set `clip.subject_track` since Phase 1 — the agent
+could always call it, `media_analysis.faces` has real detected tracks (`services/ml/pipelines/
+faces.py`) — but `compile.ts` never once read `clip.subject_track`. The same "accepted but no
+render-side behavior" gap `add_transition` (ADR-016) and `apply_effect` (ADR-015) each had before
+their own fixes; this closes the last one still open.
+
+`services/render/subject-track.ts`'s `synthesizeSubjectTrackKeyframes` (pure, no ffmpeg/I/O)
+converts a face track's per-frame normalized bboxes, filtered to a clip's trimmed
+`[in_point_sec, out_point_sec)` range, into `position_x`/`position_y`/`scale` `Keyframe`s that
+pan+zoom the clip to keep the subject centered at a fixed `SUBJECT_TRACK_ZOOM` (1.3x — modest,
+deliberately not adaptive to face size; see the module's own comment on why fixed-zoom is simpler
+to verify than per-frame adaptive sizing). `compile.ts`'s `resolveEffectiveClip` merges these into
+a *new* clip object (never mutates the input) before it reaches `compositeOntoBackground` — the
+exact same keyframe-driven transform pipeline ADR-018 already reused for overlay-track
+compositing, not a third mechanism. An author's own explicit keyframe on a given property
+(position_x/position_y/scale) wins over the synthesized one for that specific property —
+`track_subject` only fills in axes the clip doesn't already have an explicit keyframe for.
+
+Panning is clamped so the zoomed clip's edges don't pan past the canvas bounds in the common case
+(a subject too close to the source frame's edge can't be perfectly centered without the opposite
+edge showing background — the same letterboxing limit any scale-keyframed clip already has for
+an extreme aspect mismatch, not a new gap this introduces).
+
+Getting pixel-accurate math needs the source media's real pixel dimensions, which `faces.py`'s
+normalized (0..1) bboxes deliberately don't carry — `services/render/ffprobe.ts` gained
+`probeDimensions`, resolved in `render-worker.ts` (alongside a `getMediaAnalysis` fetch for the
+face-track data) *before* the pure `compileEDL` call, the same "external I/O happens in the
+worker, not the compiler" pattern the matte-resolution code right next to it already follows
+(`clipsWithSubjectTrack`, a new pure helper in `render-worker-media.ts`, mirrors
+`clipsWithAiCutout`'s existing shape).
+
+**Verified live**: `subject-track.test.ts` (8 pure-math tests: centering, clamping, track-not-
+found/no-detections-in-range error cases, local-time conversion, the property-already-explicit
+skip rule) and `compile.test.ts`'s 5 new filtergraph-shape tests prove the *intended* behavior;
+`scripts/verify-subject-track-render.ts` (new, mirrors ADR-018/019's "a script, not a vitest
+suite, because it shells out to real ffmpeg" precedent) proves it against real ffmpeg output — a
+synthetic marker moving across a source frame stays centered in the rendered canvas at every
+sampled timestamp, with a sanity check confirming the *untracked* baseline does NOT stay centered
+(so the passing case isn't vacuous). Building that script surfaced two real bugs, neither in the
+production code: `drawbox`'s time-varying `x=` expression renders fully black in this ffmpeg
+build (switched the fixture to a moving `overlay`, which ADR-018's script had already proven
+works), and `ffmpeg -ss` landing exactly on/past a clip's last frame is an unreliable seek target
+(sampled at 3.9s instead of the clip's exact 4.0s duration).
+
+**Why:** Same reasoning as ADR-018/020's neighbor fixes — a validated tool call with a real
+downstream consumer (the render compiler) that never actually reads the field it wrote is
+functionally no different from the operation not existing, except worse: it *looks* like it did
+something. FR-13 explicitly promises "follow the subject," not "record which subject was asked
+for."
+
+**Do not:** Make the zoom adaptive to face size without first deciding how to keep that
+predictable and testable — a fixed zoom was a deliberate simplicity choice, not an oversight.
+Do not skip the pixel-dimension probe and try to compute pan targets from normalized coordinates
+alone — the canvas-relative math genuinely needs real pixel dimensions, not just the aspect
+ratio. Do not let `resolveEffectiveClip` mutate its input `clip` — every other clip-transform
+path in this file (renderClipCore, compositeOntoBackground) already treats `Clip` as immutable.
+
+---
+
+## ADR-022: True Segment-Level Speed Ramps, Replacing the Flattened-Average Approximation
+
+**Decision:** The Phase 2 speed-ramp implementation reduced a clip's whole `curve` (a list of
+`(time_sec, speed)` points) down to one constant factor — `averageSpeed()`, a plain arithmetic
+mean of the speed values — and applied that single factor across the entire clip via one
+`setpts`/`atempo` pair. Documented at the time as a deliberate scope cut ("a real ramp is a
+bigger lift than Phase 2's budget covers"). The P1 review calling this out was accurate: a
+slow-mo-into-a-fast-punch curve averaged out to one unremarkable middle speed, which is not what
+"speed ramp" means to an editor — there was no ramp, just a flat rate.
+
+The fix (`effects.ts`'s `buildSpeedRampSegments`) breaks the clip's local `[0, clipDurationSec)`
+timeline into constant-rate segments at each curve breakpoint, extending the curve's first/last
+points to cover the whole clip if it doesn't already span it. A segment's own rate is the
+average of its *two boundary points'* speeds, not the whole curve's — the closest a discrete
+`(time_sec, speed)` list (no easing field, unlike `Keyframe`) gets to a continuous ramp without
+inventing an interpolation contract the schema doesn't define. `compile.ts`'s
+`applySpeedRampSegments` trims/re-zeros/speed-adjusts each segment's video (`setpts=(1/speed)*
+(PTS-STARTPTS)` — the `PTS-STARTPTS` matters here in a way it didn't for the old single-factor
+version: `trim` doesn't rebase PTS, so a segment starting partway through the clip needs its own
+explicit rebase before the speed multiply, or it desyncs from segment 0) and audio (`atrim` +
+`atempo` chain) independently, then `concat`s every segment's video together and every segment's
+audio together.
+
+**A second, pre-existing bug surfaced and got fixed alongside this**, entangled with the first:
+`renderClipCore` returned a ramped clip's *pre-ramp* `clipDurationSec` unchanged, so
+`buildTransitionChain`'s crossfade-offset math, an overlay clip's `enable` time-window (ADR-018),
+and a canvas-compositing solid background's `d=` duration were all computed against the wrong
+duration for *any* speed-ramped clip — even under the old flattened-average approximation. Now
+`renderClipCore` returns `totalRampedDurationSec(segments)` — the clip's real output duration —
+which is only equal to the pre-ramp trim length when every segment plays at speed 1.
+
+**Verified live**: `effects.test.ts` (segment-building math: multi-breakpoint curves produce
+multiple *different*-speed segments not one flattened value, curve-extension to cover the whole
+clip, out-of-order-curve sorting, speed clamping, total-duration summation) and three new
+`compile.test.ts` cases — including one asserting the *exact* crossfade `offset=` value a
+ramped-then-transitioned clip pair produces, catching the duration-propagation bug precisely
+rather than just checking the filtergraph "looks reasonable." End-to-end:
+`scripts/verify-speed-ramp-render.ts` (mirrors the ADR-018/019/021 "a script, not a vitest suite,
+because it shells out to real ffmpeg" precedent) renders a real 4-band color source through a
+real two-segment ramp (2x then 0.5x) and samples output pixels at four timestamps, confirming
+each segment shows the *correct* source color at the *correct* output time, plus the sharpest
+single check: total output duration lands at ~5s (1s + 4s, the real per-segment sum), not the
+~3.2s a flattened-average implementation would have produced (4s / avg(2, 0.5)=1.25). Building
+this script surfaced a test-authoring mistake, not a production bug: ffmpeg's named color
+`green` renders as CSS `#008000` (0,127,0), not bright `(0,255,0)` — a wrong brightness threshold
+in the script's own color-matching logic, fixed after confirming the actual sampled pixel value
+by hand before assuming the render was broken.
+
+**Why:** Same "a validated feature that looks like it works but doesn't do what it claims" class
+of gap as ADR-018/020/021's neighbor fixes, just inside a single clip's own render path instead
+of across the render pipeline's structure — a "speed ramp" that's secretly one constant rate is
+functionally indistinguishable from `apply_speed_ramp` doing nothing distinctive at all.
+
+**Do not:** Reintroduce a single-factor shortcut for "simple" curves — the segment machinery
+already collapses correctly to one segment for a single-point (or already-constant) curve, so
+there's no performance or complexity reason to special-case it. Do not use `clipDurationSec`
+(the pre-ramp value) anywhere downstream of `renderClipCore` for a clip that might be
+speed-ramped — always use the function's *returned* duration. Do not assume linear interpolation
+of the source's *sample rate* mirrors linear interpolation of *speed* — a segment's speed is the
+average of its boundary speeds, which is an approximation for a genuinely continuous ramp, not an
+exact physical integral; documented as such, not silently treated as exact.
+
+---
+
+## ADR-023: Manual-Editing Essentials — Snapping, Zoom, Ripple Trim, Keyboard Shortcuts, Editable Captions
+
+**Decision:** The timeline UI had no snapping, no zoom, no keyboard shortcuts, no ripple trim,
+and no way to edit a caption's text after it was created — every one of those gaps forced
+pixel-perfect mouse dragging at a fixed 60px/sec scale, or a destructive
+remove-then-recreate round-trip through the agent tools just to fix a typo. None of this
+required new EDL concepts; it's UI-side precision and a single new narrow operation.
+
+`geometry.ts` gained three new pure functions: `findSnapTarget` (nearest candidate within a
+pixel threshold, converted to seconds via the current zoom), and `computeRippleShifts` (given a
+trim's start boundary and delta, returns every downstream clip's shifted `start_time_sec`).
+`Timeline.tsx` wires these into the drag handlers — snap candidates are the playhead plus every
+other clip's start/end across all tracks — and adds a ripple-mode toggle, zoom +/− controls
+(15–240 px/sec, clamped), and a keydown listener for Delete/Backspace (delete selected clip), `S`
+(split), arrow keys (nudge playhead, or Shift+arrow to nudge the selected clip by 0.1s),
+ignoring all of it while focus is in a text input/textarea/contenteditable or a modifier key is
+held. `ClipInspector.tsx` gained an inline caption-text field for text-track clips, wired to a
+new `update_clip_text` operation (`packages/edl-schema`) that rewrites a clip's `.text.text`
+in place while preserving `style_preset` — deliberately narrow, content only, not timing/style,
+since trim_clip/move_clip already own timing and a restyle is a different concern.
+
+**A real, pre-existing bug surfaced and got fixed alongside this**: `computeTrimLeft` computed a
+new `in_point_sec` but never adjusted `start_time_sec` to compensate, so a plain (non-ripple)
+left-trim's drag preview (left edge moves, right edge visually anchored) disagreed with what the
+committed render actually did (right edge silently moved instead, because the clip's timeline
+position never shifted to compensate for the changed in-point). Fixed by having
+`computeTrimLeft` return a `new_start_time_sec` that shifts by the same delta as the in-point
+change, keeping the clip's *end* anchored during a plain left-trim — `Timeline.tsx`'s
+non-ripple trim-left path now issues `trim_clip` followed by `move_clip` to apply both. This was
+found by hand-tracing the pixel math while adding snapping, not by a failing test — no existing
+test exercised the drag-preview-vs-committed-render discrepancy before this pass.
+
+**Verified live**: `geometry.test.ts` expanded from 15 to 26 cases — the end-anchor fix
+(`start_time_sec` shifts by the same delta as `in_point_sec`, a symmetric backward-drag case, and
+a negative-clamp case), `findSnapTarget` (nearest-within-threshold, no-candidate-in-range,
+exact-match, tie-breaking), and `computeRippleShifts` (shifts only clips at-or-after the
+boundary, leaves earlier clips alone, zero-delta no-ops, multi-clip cascades). `index.test.ts`
+(edl-schema) added two cases for `update_clip_text`: it updates `.text.text` while preserving
+`style_preset`, and it throws `InvalidOperationError` on a clip with no `.text` at all rather
+than silently no-op'ing. `apps/web` vitest: 33/33 passing (`lib/format.test.ts` +
+`geometry.test.ts`). `packages/edl-schema` vitest: 16/16 passing, package rebuilt. `apps/web`
+production build succeeds; `apps/api` typecheck and build are clean.
+
+**Live-DB recheck**: Docker Desktop was down on the dev machine for most of this sub-task
+(first `initializing Inference manager`, then a second stale-socket variant —
+`initializing Ingest server: ...sailor-ingest.sock` — same underlying "run directory has a
+handle-locked leftover socket from an unclean previous shutdown" disease, different socket
+each time). Once Docker Desktop was restarted cleanly and `docker compose up -d` brought
+Postgres/Redis/MinIO back, the full `apps/api` suite was re-run live: **193/194 passing**. The
+one failure (`services/reference/analyze.test.ts`, `ECONNREFUSED ::1:8000` /
+`127.0.0.1:8000`) is the Python `services/ml` sidecar not running in this dev environment — a
+pre-existing, unrelated gap seen at every live-DB checkpoint this session, not a regression from
+this ADR's changes. Zero failures in anything this sub-task touched. Also not implemented: roll
+trim (adjusting the boundary between two adjacent clips as one gesture rather than trimming one
+and rippling the rest) and markers — both need new EDL/schema concepts (a roll-trim operation
+that atomically resizes two clips, a markers list) that are out of scope for a UI-precision pass.
+
+**Why:** Same category as the render-pipeline ADRs' neighbor fixes — a feature that looks
+correct in isolation (the drag preview) but silently diverges from what actually gets committed
+is worse than not having the feature, because it erodes trust in every other drag gesture too.
+Snapping/zoom/shortcuts/ripple/caption-editing are all P1 "the editor is unpleasant to use
+without these" gaps, not P0 correctness bugs — except the end-anchor fix, which is a correctness
+bug that happened to surface while building the P1 feature.
+
+**Do not:** Reintroduce a plain `trim_clip`-only path for left-trims that doesn't also issue the
+compensating `move_clip` — that reintroduces the exact preview/commit divergence this ADR fixes.
+Do not extend `update_clip_text` to accept timing or style fields — keep it single-purpose; a
+timing change is `trim_clip`/`move_clip`, a style change is a new, separate operation if/when
+that's needed. Do not treat the "130 non-DB assertions still pass" check as equivalent to a live
+DB run — re-run the full `apps/api` suite against a live stack before treating this ADR's
+DB-adjacent claims (none currently made) as verified.
+
+---
+
+## ADR-024: Render Lifecycle — Cancellation, Progress, and Retries That Can't Double-Charge
+
+**Decision:** A render job had exactly two states a user could observe: "still going" and
+"done/broken," with no way to stop a wrong or stuck render short of waiting it out, no visibility
+into how far along it was, and — the real correctness gap behind the P1 review's "retries/
+idempotency" language — no retry mechanism at all, and no refund when a render produced nothing.
+A user who hit a transient failure paid for a render they never got, with no way to try again
+without going through `POST /projects/:id/renders` and paying a second time for what might be
+the exact same problem.
+
+Four pieces, all keyed off `render_jobs` gaining `progress`, `stage`, `cancel_requested`, and
+`refunded_at` columns (`migrations/000010_render_lifecycle.sql`):
+
+1. **Cancellation is cooperative, not a process kill from the outside.** `POST /renders/:id/
+cancel` (`repositories/render_jobs.ts`'s `requestCancel`) does nothing but raise
+`cancel_requested`, guarded to jobs still `queued`/`processing` — it deliberately does NOT flip
+`status` or refund itself. Only the worker (`workers/process-render-job.ts`) — the one place that
+actually knows whether any real work was interrupted — finalizes a cancellation, by checking
+`cancel_requested` at every stage boundary (before download, before compile, before encode) and,
+during the one step long enough to matter, polling it every 2s *while ffmpeg is running* and
+aborting an `AbortSignal` threaded into `child_process.spawn` (`services/render/ffmpeg.ts`) —
+which sends the child process a real `SIGTERM`, not just a "stop checking after this point." A
+job cancelled while still queued gets picked up by a worker, sees `cancel_requested` as the very
+first thing it checks, and finalizes without doing a single byte of work.
+
+2. **Progress is stage-based, not true ffmpeg percent.** Five coarse checkpoints
+(`downloading_media`, `preparing`, `encoding`, `uploading`, `completed` at 15/35/45/90/100%) are
+written to the row as the worker actually reaches them. This is a deliberate scope cut, not an
+oversight — see "Not done" below.
+
+3. **Retries are automatic (BullMQ) for transient failures, and manual for a genuinely dead
+job.** `renderQueue.add` now passes `RENDER_JOB_QUEUE_OPTS` (3 attempts, exponential backoff) —
+safe to do without any credit-safety concern because credits are debited once, at job-creation
+time, never inside the worker itself, so BullMQ silently re-running the same processor for the
+same `render_job_id` can never double-charge. The worker's catch block checks
+`isFinalAttempt(job.attemptsMade, job.opts.attempts)` (`workers/attempt-policy.ts`, a pure
+function pulled out for a fast unit test) — a non-final attempt just re-throws and lets BullMQ's
+own backoff retry it, leaving `status` at `processing` (an honest "still being worked on," not a
+premature "failed" that would confuse a user watching it). Only the truly last attempt writes a
+terminal `failed` status. Once every attempt is exhausted, `POST /renders/:id/retry`
+(`services/render/retry-job.ts`) is how a user tries again — a fresh, separately-debited attempt
+at the exact same `edl_version_id` that failed (not the project's *current* EDL — "retry" means
+"try that again," not "render whatever the timeline looks like now"), reusing the same
+`render_jobs` row so the frontend keeps polling the URL it already has.
+
+4. **Refunds are exactly-once, via a single atomic guard, not a separate accounting pass.**
+`repositories/render_jobs.ts`'s `claimForRefund` is one `UPDATE ... WHERE refunded_at IS NULL
+RETURNING ...` — whichever caller's UPDATE actually matches a row is the only one that gets to
+refund; a second call (a stalled BullMQ job re-running the same cancellation checkpoint twice,
+for instance) finds `refunded_at` already set and silently no-ops. `services/render/lifecycle.ts`'s
+`finalizeRenderJob` wraps the claim and the credit refund (`credits.ts`'s new `refundCredits`,
+mirroring `debitCredits`'s shape) in one transaction — both commit or neither does. A retried job
+clears `refunded_at` back to `NULL` on reset (`resetForRetry`), so the new attempt can be refunded
+again if it also fails.
+
+A `cancelled` job is deliberately NOT retryable through `POST /renders/:id/retry` (409,
+`NotRetryableError`) — cancellation was a deliberate stop the user asked for, not an error to
+recover from; wanting to render after cancelling goes through the normal "Render final" button
+like any other render request.
+
+**Found live while building this**: `credits_ledger`'s `reason` column had a `CHECK (reason IN
+('render', 'agent_turn', 'ai_cutout', 'grant'))` constraint from `000001_init.sql` that didn't
+know about `render_refund` — the very first refund attempt failed closed with "violates check
+constraint credits_ledger_reason_check" (caught by `lifecycle.test.ts`, not a theoretical gap).
+Fixed in `migrations/000011_credits_ledger_render_refund.sql`.
+
+**Verified live**: `workers/attempt-policy.test.ts` (4 pure cases — the final-vs-not-final
+decision, including the "no `attempts` configured" default). `services/render/lifecycle.test.ts`
+(3 cases against real Postgres: refund on cancel, refund on failure at the cheaper preview cost,
+and the exactly-once guard — calling `finalizeRenderJob` twice for the same job only credits
+once). `services/render/retry-job.test.ts` (6 cases: re-debit and clean-slate reset, the cheaper
+preview cost, `NotRetryableError` on a non-failed job, `NotRetryableError` on a cancelled job,
+`InsufficientCreditsError` leaves the job untouched, and a second retry-style call after the
+first already flipped the job to `queued` fails cleanly rather than double-debiting).
+`app.test.ts` gained ownership tests for both new routes (another user gets 404, `cancel_requested`
+never set / no credits debited) plus the owner-path 202/409 cases.
+
+The sharpest check is `scripts/verify-render-lifecycle.ts` (`npm run verify:render-lifecycle`) —
+self-contained, no running API server or separate worker process needed, since it imports
+`processRenderJob` directly (pulled out of `render-worker.ts`'s BullMQ wiring into
+`workers/process-render-job.ts`, same "worker logic testable without a live Redis consumer loop"
+reasoning as `render-worker-media.ts`'s earlier extraction) and drives it with a
+fabricated job object against a real 12s 1080×1920 fixture. Six real scenarios, 21 checks, all
+passing against live Postgres/Redis/MinIO/ffmpeg: (A) cancelling a queued job finalizes in
+`<1s` with zero ffmpeg work; (B) a full uncancelled render establishes a real baseline (9.8s in
+this run); (C) cancelling *mid-encode* — the sharpest check — actually kills the ffmpeg child
+process early rather than just relabeling a finished render: the cancelled run's wall time comes
+in well under the baseline, `output_key` stays `null` (nothing was ever uploaded), and credits
+are refunded; (D) a final-attempt failure (bad `media_id`) marks the job `failed` and refunds;
+(E) a non-final attempt failure leaves `status` at `processing` and refunds nothing, proving
+BullMQ's silent retry path can't double-refund or prematurely alarm the user; (F) retrying a
+failed job re-debits credits, and — after simulating the user fixing the underlying EDL problem —
+actually completes for real on the retried attempt.
+
+**Why:** Same credit-safety lineage as ADR-008: a debit is supposed to model actual cost, and a
+render that produced no output — cancelled or failed — shouldn't leave the user paying for
+nothing. The double-charge risk this ADR closes is specifically the interaction between two
+features that are individually simple (automatic retries; a refund) but dangerous combined
+without the exactly-once guard: naively refunding on every worker-level failure without
+distinguishing "will retry" from "truly done" would refund a job BullMQ was about to
+successfully complete on attempt 2.
+
+**Not done** (deliberate scope cuts, not gaps): true byte/frame-level ffmpeg progress —
+parsing `-progress pipe:1` output against total expected duration across every filter-graph
+shape `compile.ts` can produce (transitions, speed ramps, multi-track composites all change what
+"percent done" even means) is a materially bigger and riskier lift than a coarse, honest stage
+indicator needs to justify; the five-stage model is real (each write reflects work actually
+started) even though it isn't fine-grained. Retrying a `cancelled` job — deliberately routed
+through the normal render flow instead, per the reasoning above. A "pause" state distinct from
+cancel — nothing in the review asked for it and BullMQ has no primitive for pausing one in-flight
+job's child process cleanly.
+
+**Do not:** Refund credits from anywhere except `finalizeRenderJob`'s guarded claim — a refund
+written directly against `users.credits_balance` without going through `claimForRefund`'s
+`refunded_at IS NULL` check reopens the double-refund hole this ADR closes. Do not add a
+per-attempt credit debit "to be safe" — the entire retry-without-double-charging design depends
+on debiting being a create-time (and manual-retry-time) event only, never something the worker
+itself does. Do not let `POST /renders/:id/retry` re-fetch the project's *current* EDL instead of
+reusing the failed attempt's `edl_version_id` — that would silently change what "retry" means
+into "render again," which is already a different, existing button.
+
+---
+
+## ADR-025: Media Normalization — Codec/Frame-Rate at Ingest, Constant Output Rate at Render
+
+**Decision:** Nothing in the ingest pipeline ever inspected an uploaded video's codec, pixel
+format, or frame-rate constancy before every downstream consumer touched it, and nothing in the
+render pipeline ever set an explicit output frame rate. Two concrete, real mechanisms this
+allowed (not hypothetical — both traced to specific lines before this ADR): (1)
+`pipelines/faces.py`, `vision_tags.py`, and `matte.py` all convert between seconds and frame
+index using OpenCV's `cap.get(CAP_PROP_FPS)` — a single averaged number that does not track true
+per-frame timing for variable-frame-rate (VFR) source, and `matte.py`'s frame-index math
+specifically can desync an AI-cutout matte from the original audio for VFR footage; (2) an
+exotic-but-decodable codec/pixel-format surfaces as an opaque ffmpeg filtergraph error at RENDER
+time — on a paid job — rather than being caught at ingest before any credits are spent; and (3)
+a project mixing clips whose source media has different (individually valid) frame rates left
+ffmpeg's concat/xfade timebase reconciliation across that boundary implicit rather than an
+intentional, tested choice — the kind of thing that produces cut-point judder without ever
+raising an ffmpeg error.
+
+Two independent, complementary fixes, deliberately not one broad "re-encode everything to a
+fixed spec" hammer:
+
+1. **Ingest-time codec/CFR normalization** (`services/ml/pipelines/normalize.py`). Every real
+video upload (not an image — `image_to_video.py`'s conversion already outputs canonical
+h264/yuv420p/aac/30fps CFR by construction) is probed (`ffprobe.py`'s new `probe_codec_info` —
+`r_frame_rate`, the stream's declared rate, vs. `avg_frame_rate`, computed from actual frame
+count ÷ duration; these diverge for genuinely VFR source, which a single averaged fps number
+can't detect) and, unless already h264 + yuv420p + (silent or aac audio) + constant frame rate,
+transcoded to that canonical shape (`-vsync cfr`, no explicit `-r` — deliberately preserves the
+source's own rate, just makes it *constant*, not a specific target) before ASR/scenes/beats/
+faces/vision-tags/proxy-thumbnail-waveform ever run. `job_queue/consumer.py` overwrites
+`storage_key` in place with the normalized result — the exact precedent `image_to_video.py`
+already established for a still-image upload (there, image → video; here, non-canonical video →
+canonical video) — so every downstream consumer, including `apps/api`'s render worker, keeps
+reading `media.storage_key` with zero code changes anywhere else.
+
+2. **Render-time explicit output frame rate** (`compile.ts`'s `OUTPUT_FPS = 30`, a bare `-r 30`
+on the final encode). This is what actually closes the cross-clip-rate-mismatch risk — ingest-time
+normalization intentionally does NOT force every source to one fixed rate (see "Why" below), so
+a project can still legitimately combine a 24fps clip with a 60fps clip; the output-side `-r`
+resamples whatever the concat/xfade filtergraph internally produces to one known constant rate at
+encode time, regardless of what the inputs were. 30fps matches Instagram Reels' standard target
+and this codebase's own `image_to_video.py` precedent.
+
+**Verified live**: `services/ml/tests/test_normalize.py` — 14 cases. `is_canonical` is a pure
+function over a plain dict (7 fast, DB/ffmpeg-free cases: true for canonical input, true for a
+silent canonical source, false for wrong codec/pixel-format/audio-codec, false when
+`r_frame_rate`/`avg_frame_rate` diverge — the actual VFR signature, false for an undeterminable
+`0/0` rate, tolerant of tiny rational-rounding noise between the two). Real ffmpeg/ffprobe, no
+mocking (`probe_codec_info` against the already-committed `static_shot.mp4` fixture; a real
+non-h264 `mpeg4` fixture built on the fly, transcoded via `normalize_video`, and re-probed to
+confirm the *output* is now canonical — a full round-trip, not just "the function ran without
+throwing"; audio canonicalization proven the same way with an `mp3`-encoded source; a silent
+source produces a silent canonical output; an unreadable input raises `NormalizationError`
+cleanly). One more real integration case exercises the exact sequence `consumer.py` runs against
+live MinIO — upload a non-canonical fixture, download, probe, transcode, upload back to the SAME
+key, download again, confirm canonical — proving the overwrite-in-place mechanism against real
+object storage, not just local files.
+
+`apps/api`'s `compile.test.ts` gained a case asserting `-r 30` is set for both quality tiers. The
+sharpest check is `scripts/verify-frame-rate-normalization.ts` (`npm run verify:frame-rate`):
+builds a real 24fps CFR clip and a real 60fps CFR clip (confirmed genuinely different rates
+before rendering — this test would be vacuous otherwise), cuts them back-to-back through the
+real `compileEDL` → ffmpeg pipeline, and ffprobes the actual output: lands at a real constant
+30fps (`r_frame_rate == avg_frame_rate == 30`, not just declared so), with a sane ~4s total
+duration proving the resample didn't silently drop or duplicate the wrong amount of material. 4/4
+checks passing. Full `apps/api` suite and full `services/ml` suite both re-run clean against live
+Postgres/Redis/MinIO — see the session's running total in ROADMAP.md for the exact count.
+
+**Why:** Two separate mechanisms need two separate fixes at two different points in the
+pipeline, and conflating them into one "just re-encode every upload to a fixed 30fps at ingest"
+rule would be both wasteful and incomplete: wasteful because an already-fine 24fps CFR upload
+used in a single-clip project has no VFR-drift problem and no cross-clip mismatch to guard
+against, so forcing it to 30fps is pure re-encode cost/quality loss for zero correctness benefit;
+incomplete because even if ingest forced every source to one fixed rate, that guarantee only
+holds if literally every clip in a project came from an upload processed after this ADR shipped
+— a render-time normalization is the only place that can guarantee a consistent output regardless
+of what mix of source rates the EDL actually references.
+
+**Not done** (deliberate scope cuts): **loudness normalization** — nothing measures or equalizes
+integrated LUFS across sources; `compile.ts`'s final `amix` explicitly runs with `normalize=0`,
+and a user relies entirely on manually authoring a `volume_envelope` (`add_audio_track`) to
+compensate for a loudness mismatch between clips. Named in the same P1 review item as codec/
+frame-rate but scoped out of this pass — it's a genuinely separate problem (perceptual audio
+level, not codec/timing compatibility) with its own design questions (what target LUFS, does it
+apply automatically or as an opt-in per clip, does it interact with the existing manual ducking
+envelopes) that don't share an implementation with the codec/frame-rate fix above. A true
+genuinely-VFR fixture (as opposed to `is_canonical`'s pure-function VFR-detection tests, which
+are real but synthetic dict inputs) was not constructed for the live ffmpeg round-trip tests —
+reliably reproducing true variable inter-frame timing via lavfi is materially fiddlier than a
+plain codec mismatch and the pure-function tests already cover the detection logic; `-vsync cfr`
+itself is a well-established, standard ffmpeg mechanism, not new code this project wrote.
+
+**Do not:** Force a fixed target frame rate at ingest time "to be extra safe" — that's exactly
+the wasteful, redundant-with-the-render-side-fix design this ADR deliberately avoided; the
+render-time `-r 30` is what guarantees cross-clip consistency, not the ingest step. Do not read
+`OUTPUT_FPS` from `QUALITY_SETTINGS` per-tier or let it vary between preview/final — it needs to
+be one constant value specifically because its job is cross-render consistency, not a quality
+knob. Do not remove the `is_canonical` "already fine, skip transcoding" fast path to simplify the
+code — every canonical upload avoiding a needless re-encode is the whole reason this isn't
+"always transcode every upload."
+
+---
+
+## ADR-026: Local MCP Tool Server & Personal Access Token Authentication
+
+**Decision:** `apps/mcp-server` exposes the editor's complete capabilities to external MCP
+clients (Claude Desktop, Claude Code) over standard I/O (stdio). MCP acts as a **third caller**
+to the existing REST API, routing all EDL mutations through the exact same `PATCH /projects/:id/edl`
+-> `performOperation` -> `commitEDLVersion` pipeline (ADR-001, ADR-010).
+
+Authentication uses **Personal Access Tokens (PAT)** with a `pat_` prefix, hashed with SHA-256
+and stored in `personal_access_tokens` (`migrations/000012_personal_access_tokens_and_mcp_actor.sql`).
+The raw token is returned once on creation and never stored raw. The 7-day browser JWT session
+mechanism is untouched.
+
+Attribution: `'mcp'` is added as a valid actor to `edl_versions.created_by` and `edl_operations.actor`.
+Every mutating tool requires a non-empty `reasoning` parameter (ADR-005).
+
+External Claude clients operate through the user's Claude subscription via MCP stdio — no
+`ANTHROPIC_API_KEY` is required by the backend for this path.
+
+**Why:** Allows users to drive the editor directly from Claude Desktop using their own subscription,
+without duplicating domain logic or compromising validation, authorization, or audit trails.
+
+**Do not:** Introduce direct database writes from the MCP server, bypass `OperationSchema` validation,
+or allow mutations without a `reasoning` string.
+
+---
+
+## ADR-027: Structured Multi-Agent Planning & Verification Pipeline (Phase B1/B2)
+
+**Decision:** Evolve the in-house agent edit loop (`runAgentEdit`) into structured pipeline
+stages:
+1. **Research**: Analyzes media summaries (speech, scenes, visual tags, beat grid, faces).
+2. **Plan**: Ordered list of intended operations and rationales before execution.
+3. **Alignment/Safety**: Validates intent against constraints (ADR-002, destructive limits).
+4. **Execution**: Issues validated mutations via `performOperation` with audit logging (ADR-005).
+5. **Verification**: Evaluates resulting EDL state against original request with confidence scoring.
+
+**Phase B1 (implemented)**: Produces structured stages within the single-turn budget to avoid
+multi-call latency and token cost inflation.
+
+**Phase B2 (deferred)**: Multi-model orchestration with distinct specialist model calls is
+documented as a future checkpoint, gated on evaluating whether B1 single-pass structure is
+sufficient.

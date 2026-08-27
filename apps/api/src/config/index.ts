@@ -43,4 +43,21 @@ export const config = {
   metaAppSecret: process.env.META_APP_SECRET ?? "",
   metaOAuthRedirectUri: process.env.META_OAUTH_REDIRECT_URI ?? "http://localhost:4000/auth/instagram/callback",
   webAppUrl: process.env.WEB_APP_URL ?? "http://localhost:3000",
+  // Auth (P0 production blocker — previously every route trusted a client-supplied user_id/
+  // project_id with zero verification, see DECISIONS.md ADR-017). No insecure fallback in
+  // production: a real deployment must set a real secret, not silently run with a guessable
+  // dev default.
+  jwtSecret: required("JWT_SECRET", process.env.NODE_ENV === "production" ? undefined : "dev-only-insecure-secret"),
+  jwtExpiresIn: process.env.JWT_EXPIRES_IN ?? "7d",
+  // Short-lived signing key for the Instagram OAuth `state` param (services/publish/connect.ts)
+  // — separate purpose from jwtSecret so a leaked OAuth state token can't be replayed as a
+  // session token, and vice versa.
+  oauthStateSecret: required(
+    "OAUTH_STATE_SECRET",
+    process.env.NODE_ENV === "production" ? undefined : "dev-only-insecure-oauth-state-secret",
+  ),
+  // Shared secret the ML sidecar (services/ml) attaches to its callback requests (media
+  // analysis, AI-cutout ready/failed) so those internal endpoints can't be hit by an arbitrary
+  // caller to inject fake analysis data or falsely mark a user's media/cutout failed.
+  internalApiToken: required("INTERNAL_API_TOKEN", process.env.NODE_ENV === "production" ? undefined : "dev-only-insecure-internal-token"),
 };

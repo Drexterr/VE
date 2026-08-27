@@ -1,5 +1,5 @@
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from "react";
-import { AlertCircleIcon, CheckCircleIcon, ClockIcon, LoaderIcon } from "./icons";
+import { AlertCircleIcon, CheckCircleIcon, ClockIcon, LoaderIcon, XCircleIcon } from "./icons";
 
 export function Card({ children, className = "" }: { children: ReactNode; className?: string }) {
   return <div className={`rounded-xl border border-gray-200 bg-white shadow-sm ${className}`}>{children}</div>;
@@ -69,7 +69,7 @@ export function Input({ className = "", ...props }: InputHTMLAttributes<HTMLInpu
   );
 }
 
-type Status = "pending" | "processing" | "ready" | "failed" | "completed" | "queued" | "published" | "container_created" | string;
+type Status = "pending" | "processing" | "ready" | "failed" | "completed" | "queued" | "published" | "container_created" | "cancelled" | string;
 
 const badgeStyle: Record<string, { classes: string; icon: ReactNode }> = {
   ready: { classes: "bg-emerald-50 text-emerald-700 ring-emerald-600/20", icon: <CheckCircleIcon className="h-3 w-3" /> },
@@ -80,6 +80,7 @@ const badgeStyle: Record<string, { classes: string; icon: ReactNode }> = {
   queued: { classes: "bg-amber-50 text-amber-700 ring-amber-600/20", icon: <ClockIcon className="h-3 w-3" /> },
   container_created: { classes: "bg-amber-50 text-amber-700 ring-amber-600/20", icon: <ClockIcon className="h-3 w-3" /> },
   failed: { classes: "bg-red-50 text-red-700 ring-red-600/20", icon: <AlertCircleIcon className="h-3 w-3" /> },
+  cancelled: { classes: "bg-gray-100 text-gray-600 ring-gray-500/20", icon: <XCircleIcon className="h-3 w-3" /> },
 };
 
 export function StatusBadge({ status }: { status: Status }) {

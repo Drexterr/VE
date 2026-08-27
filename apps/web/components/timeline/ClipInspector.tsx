@@ -1,8 +1,8 @@
 "use client";
 
-import type { Clip, Easing, Keyframe, Operation } from "@reels/edl-schema";
+import type { Clip, EDL, Easing, Keyframe, Operation } from "@reels/edl-schema";
 import { useEffect, useState } from "react";
-import { api, type AiCutout } from "@/lib/api-client";
+import { api, type AiCutout, type Media } from "@/lib/api-client";
 
 // Phase 2 (ROADMAP.md): chroma key controls, the effect stack, keyframed animation, and AI
 // background removal all render server-side (apps/api/src/services/render/*) but need a real UI
@@ -23,6 +23,8 @@ function buttonClass() {
 
 export function ClipInspector({
   projectId,
+  edl,
+  media,
   clip,
   label,
   playheadSec,
@@ -30,6 +32,8 @@ export function ClipInspector({
   onCutoutRequested,
 }: {
   projectId: string;
+  edl: EDL;
+  media: Media[];
   clip: Clip;
   label: string;
   playheadSec: number;
@@ -50,6 +54,14 @@ export function ClipInspector({
 
   const [cutoutBackground, setCutoutBackground] = useState<"transparent" | "color">("transparent");
   const [cutoutColor, setCutoutColor] = useState("#000000");
+
+  // Manual-editing essentials: editable captions (update_clip_text) — a caption/text clip could
+  // be added but never edited afterward, meaning a typo meant delete-and-recreate.
+  const [captionText, setCaptionText] = useState(clip.text?.text ?? "");
+  useEffect(() => {
+    queueMicrotask(() => setCaptionText(clip.text?.text ?? ""));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clip.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -99,9 +111,115 @@ export function ClipInspector({
 
   const isTextLikeClip = clip.text !== undefined;
 
+  // ADR-018: a clip on a "video" track can be sent to a different video track (an overlay layer
+  // added via Timeline's "+ Video layer" button) to become a picture-in-picture / cutaway
+  // composited over the base track, instead of part of the main sequence. Only offered between
+  // video tracks — moving a caption/audio clip onto a video track isn't a validation error at
+  // the schema level, but it's not a meaningful editing action either.
+  const currentTrack = edl.tracks.find((t) => t.clips.some((c) => c.id === clip.id));
+  const otherVideoTracks = currentTrack?.kind === "video" ? edl.tracks.filter((t) => t.kind === "video" && t.id !== currentTrack.id) : [];
+  const [moveTargetTrackId, setMoveTargetTrackId] = useState(otherVideoTracks[0]?.id ?? "");
+  // This component isn't remounted when the selected clip changes (Timeline.tsx renders it
+  // without a `key`, matching every other piece of local state here) — reset the target-track
+  // selection whenever the clip changes so a stale track id from a previously selected clip
+  // can't be submitted for a clip it no longer applies to.
+  useEffect(() => {
+    // Deferred a tick (react-hooks/set-state-in-effect: no synchronous setState in an effect
+    // body).
+    queueMicrotask(() => setMoveTargetTrackId(otherVideoTracks[0]?.id ?? ""));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clip.id]);
+
+  // ADR-021: track_subject now actually renders (compile.ts converts the referenced face
+  // track's per-frame bbox into pan/zoom keyframes) — offers the clip's media's detected face
+  // tracks as real choices rather than a bare track id the user would have no way to identify.
+  const clipMedia = clip.media_id ? media.find((m) => m.id === clip.media_id) : undefined;
+  const faceTracks = clipMedia?.faces ?? [];
+  const [subjectTrackId, setSubjectTrackId] = useState(clip.subject_track?.track_id ?? faceTracks[0]?.track_id ?? "");
+  useEffect(() => {
+    queueMicrotask(() => setSubjectTrackId(clip.subject_track?.track_id ?? faceTracks[0]?.track_id ?? ""));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clip.id]);
+
   return (
     <div className="flex flex-col gap-4 rounded-lg border border-gray-200 bg-gray-50/60 p-4 text-xs">
       <p className="font-semibold text-gray-800">Clip: {label}</p>
+
+      {isTextLikeClip && (
+        <div className="flex flex-col gap-2">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">Caption text</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              className={`${fieldClass()} min-w-[12rem] flex-1`}
+              value={captionText}
+              onChange={(e) => setCaptionText(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && captionText.trim() && run({ tool: "update_clip_text", clip_id: clip.id, text: captionText })}
+              placeholder="Caption text"
+            />
+            <button
+              className={buttonClass()}
+              disabled={busy || !captionText.trim() || captionText === clip.text?.text}
+              onClick={() => run({ tool: "update_clip_text", clip_id: clip.id, text: captionText })}
+            >
+              Save text
+            </button>
+          </div>
+        </div>
+      )}
+
+      {otherVideoTracks.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">
+            Layer — currently on {currentTrack?.id}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <select className={fieldClass()} value={moveTargetTrackId} onChange={(e) => setMoveTargetTrackId(e.target.value)}>
+              {otherVideoTracks.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.id}
+                </option>
+              ))}
+            </select>
+            <button
+              className={buttonClass()}
+              disabled={busy || !moveTargetTrackId}
+              onClick={() => run({ tool: "move_clip_to_track", clip_id: clip.id, track_id: moveTargetTrackId })}
+            >
+              Move to layer
+            </button>
+          </div>
+          <p className="text-gray-500">
+            A clip on a second video track composites on top of the base track at its own timing — use position/scale
+            keyframes above to make it picture-in-picture.
+          </p>
+        </div>
+      )}
+
+      {!isTextLikeClip && faceTracks.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-400">
+            Track subject
+            {clip.subject_track && <span className="ml-1 normal-case text-gray-400">— currently: {clip.subject_track.track_id}</span>}
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <select className={fieldClass()} value={subjectTrackId} onChange={(e) => setSubjectTrackId(e.target.value)}>
+              {faceTracks.map((t) => (
+                <option key={t.track_id} value={t.track_id}>
+                  {t.track_id} ({t.frames.length} detections)
+                </option>
+              ))}
+            </select>
+            <button
+              className={buttonClass()}
+              disabled={busy || !subjectTrackId}
+              onClick={() => run({ tool: "track_subject", clip_id: clip.id, ref: { track_id: subjectTrackId, target_type: "face" } })}
+            >
+              Lock zoom to this subject
+            </button>
+          </div>
+          <p className="text-gray-500">Pans/zooms the clip to keep this detected face centered — a real render-time crop, not just metadata.</p>
+        </div>
+      )}
 
       {!isTextLikeClip && (
         <div className="flex flex-col gap-2">

@@ -24,7 +24,7 @@ export async function requestAiCutout(params: {
   clipId: string;
   settings: unknown;
   reasoning?: string;
-  actor: "agent" | "user";
+  actor: "agent" | "user" | "mcp";
 }): Promise<{ edl: PerformOperationResult["edl"]; edlVersionId: string; cutout: AiCutoutRow }> {
   const parsedSettings = AICutoutSettingsSchema.safeParse(params.settings);
   if (!parsedSettings.success) throw new AiCutoutRequestError(parsedSettings.error.message);

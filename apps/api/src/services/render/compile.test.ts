@@ -35,6 +35,17 @@ describe("compileEDL: render_preview vs render_final", () => {
     expect(compiled.args[compiled.args.indexOf("-movflags") + 1]).toBe("+faststart");
   });
 
+  // ADR-025: an explicit output -r is the render-side half of media normalization — without it,
+  // clips whose source media has different (individually-correct) frame rates left ffmpeg's
+  // concat/xfade timebase reconciliation implicit rather than an intentional, tested choice.
+  it("sets an explicit constant output frame rate (-r 30), for both quality tiers", () => {
+    const final = compileEDL(edlWithOneClip(), mediaPaths, "/tmp/out.mp4", "/tmp", "final");
+    expect(final.args[final.args.indexOf("-r") + 1]).toBe("30");
+
+    const preview = compileEDL(edlWithOneClip(), mediaPaths, "/tmp/out.mp4", "/tmp", "preview");
+    expect(preview.args[preview.args.indexOf("-r") + 1]).toBe("30");
+  });
+
   it("produces a smaller, faster-preset render for 'preview' quality", () => {
     const compiled = compileEDL(edlWithOneClip(), mediaPaths, "/tmp/out.mp4", "/tmp", "preview");
     const filterComplex = compiled.args[compiled.args.indexOf("-filter_complex") + 1];
@@ -112,12 +123,61 @@ describe("compileEDL: Phase 2 effect stack", () => {
     expect(filter).toContain("trim=duration=0.5");
   });
 
-  it("compiles speed_ramp to an average-speed setpts/atempo pair on both video and audio", () => {
+  // ADR-022: real segment-level ramps, not a single flattened average-speed factor.
+  it("a single-point curve still compiles to one constant-speed segment (backward compatible with the old average-speed behavior)", () => {
     const edl = edlWithOneClip();
     edl.tracks[0].clips[0] = { ...clip, effects: [{ type: "speed_ramp", curve: [{ time_sec: 0, speed: 2 }] }] };
     const filter = filterOf(edl);
-    expect(filter).toContain("setpts=(1/2)*PTS");
+    expect(filter).toContain("setpts=(1/2)*(PTS-STARTPTS)");
     expect(filter).toContain("atempo=2.0000");
+    expect(filter).toContain("concat=n=1:v=1:a=0");
+  });
+
+  it("a multi-point curve compiles to multiple segments with DIFFERENT speeds — a real ramp, not one flattened factor", () => {
+    const edl = edlWithOneClip();
+    edl.tracks[0].clips[0] = {
+      ...clip,
+      out_point_sec: 4, // 4s clip, curve spans it exactly
+      effects: [
+        {
+          type: "speed_ramp",
+          curve: [
+            { time_sec: 0, speed: 0.5 },
+            { time_sec: 2, speed: 2 },
+            { time_sec: 4, speed: 0.5 },
+          ],
+        },
+      ],
+    };
+    const filter = filterOf(edl);
+    // Two segments (0-2, 2-4), each the average of its own two boundary speeds — 1.25 both
+    // times here, but critically compiled as two SEPARATE trim+setpts+atempo chains, not one.
+    expect(filter).toContain("trim=start=0:end=2,setpts=(1/1.25)*(PTS-STARTPTS)");
+    expect(filter).toContain("trim=start=2:end=4,setpts=(1/1.25)*(PTS-STARTPTS)");
+    expect(filter).toContain("concat=n=2:v=1:a=0");
+    expect(filter).toContain("concat=n=2:v=0:a=1");
+  });
+
+  it("a ramped clip's ACTUAL output duration (not its pre-ramp trim length) drives the next clip's crossfade offset", () => {
+    // Real bug this fixes: renderClipCore used to return the clip's pre-ramp clipDurationSec
+    // unchanged even after speed-ramping it, so buildTransitionChain's crossfade offset math
+    // (offset = cumulativeDurationSec - transitionDuration) was computed against the WRONG
+    // duration for any ramped clip, hard-cutting or overlapping at the wrong point in a way
+    // that would look wrong or fail depending on how far off it was — a pre-existing bug,
+    // separate from (but entangled with) "the ramp itself isn't real."
+    const edl = emptyEDL();
+    // Clip 0: 2s trimmed, constant 2x speed -> 1s actual output duration.
+    const rampedClip: Clip = { ...clip, id: "c0", effects: [{ type: "speed_ramp", curve: [{ time_sec: 0, speed: 2 }] }] };
+    // Clip 1: crossfades in with a 0.3s transition.
+    const secondClip: Clip = { ...clip, id: "c1", transitions: { in: { type: "fade", duration_sec: 0.3 } } };
+    edl.tracks.push({ id: "video-1", kind: "video", clips: [rampedClip, secondClip] });
+
+    const compiled = compileEDL(edl, mediaPaths, "/tmp/out.mp4", "/tmp");
+    const filter = compiled.args[compiled.args.indexOf("-filter_complex") + 1];
+    // offset = cumulativeDurationSec (1, the RAMPED duration) - 0.3 = 0.7. The old bug would
+    // have used the pre-ramp 2s trim length instead, producing offset=1.7.
+    expect(filter).toContain("offset=0.7");
+    expect(filter).not.toContain("offset=1.7");
   });
 
   it("compiles keyframes into an animated scale/rotate/opacity chain composited over a canvas", () => {
@@ -216,5 +276,147 @@ describe("compileEDL: Phase 2 effect stack", () => {
     });
     const filter = filterOf(edl);
     expect(filter).toContain("drawtext");
+  });
+});
+
+// ADR-018: a second "video" track composites as a time-positioned overlay layer on top of the
+// base track, instead of being silently ignored (the P0 gap: "the renderer explicitly processes
+// one sequential video track and ignores overlap timing").
+describe("compileEDL: multi-track video compositing (ADR-018)", () => {
+  const mediaPaths = new Map([
+    ["media-1", "/tmp/base.mp4"],
+    ["media-2", "/tmp/overlay.mp4"],
+  ]);
+
+  function edlWithBaseAndOverlay(overlayClip: Partial<Clip>) {
+    const edl = emptyEDL();
+    edl.tracks.push({ id: "video-1", kind: "video", clips: [clip] }); // base track, spans [0, 2)
+    edl.tracks.push({
+      id: "video-2",
+      kind: "video",
+      clips: [{ ...clip, id: "ovl1", media_id: "media-2", start_time_sec: 5, ...overlayClip }],
+    });
+    return edl;
+  }
+
+  function filterOf(overlayClip: Partial<Clip>) {
+    const compiled = compileEDL(edlWithBaseAndOverlay(overlayClip), mediaPaths, "/tmp/out.mp4", "/tmp");
+    return compiled.args[compiled.args.indexOf("-filter_complex") + 1];
+  }
+
+  it("only the first video track feeds the base concat/transition chain — additional video tracks are not concatenated", () => {
+    const filter = filterOf({});
+    // The overlay clip's own decoded label must never reach buildTransitionChain's concat input
+    // list the way base-track clips do — it should only appear as an `overlay=` second input.
+    expect(filter).not.toMatch(/concat=n=2/);
+  });
+
+  it("time-shifts the overlay clip's pts to its start_time_sec and gates visibility with enable=between(t,...)", () => {
+    const filter = filterOf({ start_time_sec: 5 });
+    expect(filter).toContain("setpts=PTS-STARTPTS+5/TB");
+    expect(filter).toContain("enable='between(t\\,5\\,7)'"); // start 5, duration 2 (out 2 - in 0)
+  });
+
+  it("an overlay clip with no keyframes fill-crops and composites without shortest=1 (would truncate the whole base track)", () => {
+    const filter = filterOf({});
+    expect(filter).toContain("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920");
+    expect(filter).not.toContain("overlay=shortest=1");
+    expect(filter).toMatch(/overlay=enable='between\(t\\,5\\,7\)'/);
+  });
+
+  it("an overlay clip with keyframes positions itself via overlay x/y (picture-in-picture), still gated by enable", () => {
+    const filter = filterOf({
+      keyframes: [
+        { property: "scale", time_sec: 0, value: 0.3, easing: "linear" },
+        { property: "position_x", time_sec: 0, value: 50, easing: "linear" },
+        { property: "position_y", time_sec: 0, value: 50, easing: "linear" },
+      ],
+    });
+    expect(filter).toContain("overlay=x=");
+    expect(filter).toMatch(/overlay=x='\([\s\S]*?\)':y='\([\s\S]*?\)':format=auto:enable='between\(t\\,5\\,7\)'/);
+  });
+
+  it("mixes the overlay clip's audio in via amix, delayed to its start_time_sec", () => {
+    const filter = filterOf({});
+    expect(filter).toContain("adelay=5000:all=1");
+    expect(filter).toMatch(/amix=inputs=2/);
+  });
+
+  it("a chroma-keyed overlay clip composites onto the base track itself, not a solid color — real media-backed background (ADR-018)", () => {
+    const filter = filterOf({
+      chroma_key: { key_color: "#00FF00", tolerance: 0.4, edge_feather: 0.1, spill_suppression: 0.3 },
+    });
+    // Its background input is the base track's own running video label (v0's concat/transition
+    // output), never a `color=...` source the way a standalone chroma-keyed base-track clip gets.
+    expect(filter).toContain("colorkey=0x00FF00");
+    expect(filter).not.toMatch(/\[color=c=black/);
+  });
+
+  it("z-order is video-track array order: a third video track composites on top of the second's own result, not independently onto the base", () => {
+    const edl = edlWithBaseAndOverlay({}); // video-1 (base, clip label 0), video-2 (overlay, clip label 1: ovl1)
+    edl.tracks.push({
+      id: "video-3",
+      kind: "video",
+      clips: [{ ...clip, id: "ovl2", media_id: "media-2", start_time_sec: 8 }], // clip label 2
+    });
+    const compiled = compileEDL(edl, mediaPaths, "/tmp/out.mp4", "/tmp");
+    const filter = compiled.args[compiled.args.indexOf("-filter_complex") + 1];
+    // ovl1 (label "1") is the first overlay processed, so its result is "v1_final"; ovl2 (label
+    // "2") must overlay directly onto that exact label, proving true chained layering rather
+    // than both independently overlaying onto the base track's own concat/transition output.
+    expect(filter).toMatch(/\[v1_final\]\[v2[\s\S]*?\]overlay=/);
+  });
+});
+
+// ADR-021: track_subject validated and set clip.subject_track since Phase 1 but had no
+// render-side behavior at all — the P0 gap this closes.
+describe("compileEDL: track_subject render support (ADR-021)", () => {
+  const mediaPaths = new Map([["media-1", "/tmp/base.mp4"]]);
+  const dimensions = new Map([["media-1", { width: 1000, height: 1000 }]]);
+  const faces = new Map([["media-1", [{ track_id: "face-0", frames: [{ time_sec: 0.5, bbox: [0.4, 0.4, 0.2, 0.2] as [number, number, number, number] }] }]]]);
+
+  function edlWithSubjectTrackedClip() {
+    const edl = emptyEDL();
+    edl.tracks.push({
+      id: "video-1",
+      kind: "video",
+      clips: [{ ...clip, subject_track: { track_id: "face-0", target_type: "face" } }],
+    });
+    return edl;
+  }
+
+  it("compiles a subject-tracked clip through the keyframe/overlay compositing path", () => {
+    const compiled = compileEDL(edlWithSubjectTrackedClip(), mediaPaths, "/tmp/out.mp4", "/tmp", "final", new Map(), dimensions, faces);
+    const filter = compiled.args[compiled.args.indexOf("-filter_complex") + 1];
+    expect(filter).toContain("overlay=x=");
+  });
+
+  it("throws a clear error when subject_track is set but no source dimensions were resolved for its media", () => {
+    expect(() => compileEDL(edlWithSubjectTrackedClip(), mediaPaths, "/tmp/out.mp4", "/tmp")).toThrow(/no source dimensions were resolved/);
+  });
+
+  it("throws a clear error when the referenced face track doesn't exist", () => {
+    const edl = edlWithSubjectTrackedClip();
+    edl.tracks[0].clips[0].subject_track = { track_id: "no-such-track", target_type: "face" };
+    expect(() => compileEDL(edl, mediaPaths, "/tmp/out.mp4", "/tmp", "final", new Map(), dimensions, faces)).toThrow(
+      /track_subject references an unknown track/,
+    );
+  });
+
+  it("an explicit user keyframe on position_x wins over subject_track's synthesized one for that property", () => {
+    const edl = edlWithSubjectTrackedClip();
+    edl.tracks[0].clips[0].keyframes = [{ property: "position_x", time_sec: 0, value: 999, easing: "linear" }];
+    const compiled = compileEDL(edl, mediaPaths, "/tmp/out.mp4", "/tmp", "final", new Map(), dimensions, faces);
+    const filter = compiled.args[compiled.args.indexOf("-filter_complex") + 1];
+    // The explicit value (999) should appear in the x expression; the synthesized position_y
+    // (untouched by the explicit keyframe) still comes from subject_track.
+    expect(filter).toContain("999");
+  });
+
+  it("does not affect a clip with no subject_track set", () => {
+    const edl = emptyEDL();
+    edl.tracks.push({ id: "video-1", kind: "video", clips: [clip] });
+    // No dimensions/faces provided at all — must not throw, since nothing needs them.
+    expect(() => compileEDL(edl, mediaPaths, "/tmp/out.mp4", "/tmp")).not.toThrow();
   });
 });

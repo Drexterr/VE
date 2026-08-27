@@ -19,9 +19,63 @@ export function resolveLutFilter(presetId: string): string {
   return LUT_PRESETS[presetId] ?? LUT_PRESETS.vivid;
 }
 
-export function averageSpeed(curve: Array<{ time_sec: number; speed: number }>): number {
-  if (curve.length === 0) return 1;
-  return curve.reduce((acc, p) => acc + p.speed, 0) / curve.length;
+export type SpeedRampSegment = { startSec: number; endSec: number; speed: number };
+
+// atempo only accepts 0.25..4.0 in a single instance safely (compile.ts's buildAtempoChain
+// chains instances to reach a wider effective factor for audio); video's setpts has no such
+// hard limit, but clamping both to the same range keeps a segment's video and audio speed
+// identical rather than picking different effective bounds for each.
+const MIN_SPEED_FACTOR = 0.25;
+const MAX_SPEED_FACTOR = 4;
+
+function clampSpeed(speed: number): number {
+  return Math.min(Math.max(speed, MIN_SPEED_FACTOR), MAX_SPEED_FACTOR);
+}
+
+/**
+ * ADR-022: a true variable-speed ramp, not `averageSpeed`'s flattened single constant factor
+ * (the previous implementation — "not an actual ramp" was the whole complaint). Breaks the
+ * clip's local timeline into constant-rate segments at each curve breakpoint; a segment's own
+ * rate is the average of its two boundary points' speeds — the closest a discrete curve of
+ * plain `(time_sec, speed)` points (no easing field, unlike `Keyframe`) gets to a continuous
+ * ramp without inventing an interpolation contract the schema doesn't define. Extends the
+ * curve's first/last points to cover the full `[0, clipDurationSec)` range if the curve itself
+ * doesn't already span the whole clip, so every part of the clip has a defined speed — a curve
+ * like `[{time_sec: 1, speed: 2}]` on a 3s clip still gets a rate for [0,1) and [1,3).
+ */
+export function buildSpeedRampSegments(
+  curve: Array<{ time_sec: number; speed: number }>,
+  clipDurationSec: number,
+): SpeedRampSegment[] {
+  if (curve.length === 0) return [{ startSec: 0, endSec: clipDurationSec, speed: 1 }];
+
+  const sorted = [...curve].sort((a, b) => a.time_sec - b.time_sec);
+  const points = [...sorted];
+  if (points[0].time_sec > 0) points.unshift({ time_sec: 0, speed: points[0].speed });
+  if (points[points.length - 1].time_sec < clipDurationSec) {
+    points.push({ time_sec: clipDurationSec, speed: points[points.length - 1].speed });
+  }
+
+  const segments: SpeedRampSegment[] = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const endSec = Math.min(b.time_sec, clipDurationSec);
+    if (endSec <= a.time_sec) continue; // zero-length or out-of-range breakpoint — skip, not a zero-duration trim
+    segments.push({ startSec: a.time_sec, endSec, speed: clampSpeed((a.speed + b.speed) / 2) });
+  }
+
+  // A curve entirely outside [0, clipDurationSec), or otherwise degenerate to zero usable
+  // segments, still has to leave the clip playing at *some* defined rate.
+  return segments.length > 0 ? segments : [{ startSec: 0, endSec: clipDurationSec, speed: 1 }];
+}
+
+/** The clip's actual output duration once speed-ramped — segments rarely sum back to
+ * clipDurationSec (only when every segment's speed is exactly 1), so anything downstream that
+ * composites/times this clip (transitions, overlay windows, the solid-background duration) must
+ * use this, not the pre-ramp clipDurationSec. */
+export function totalRampedDurationSec(segments: SpeedRampSegment[]): number {
+  return segments.reduce((acc, s) => acc + (s.endSec - s.startSec) / s.speed, 0);
 }
 
 function hexToRgb(hex: string): [number, number, number] {

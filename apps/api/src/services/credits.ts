@@ -10,7 +10,7 @@ export const PREVIEW_RENDER_COST_CREDITS = 2; // Phase 1 — cheaper, lower-res 
 export const AGENT_TURN_COST_CREDITS = 1; // Phase 1
 export const AI_CUTOUT_COST_CREDITS = 5; // Phase 2, ADR-009 — always separate from a render's base cost
 
-export type CreditReason = "render" | "agent_turn" | "ai_cutout" | "grant";
+export type CreditReason = "render" | "agent_turn" | "ai_cutout" | "grant" | "render_refund";
 
 export class InsufficientCreditsError extends Error {}
 
@@ -43,6 +43,33 @@ export async function debitCredits(
     userId,
     -amount,
     reason,
+    refId ?? null,
+  ]);
+}
+
+/**
+ * The credit-safety half of render lifecycle (ADR-024): a render that never produces output —
+ * cancelled by the user, or failed after every BullMQ retry attempt is exhausted — must not
+ * leave the user paying for nothing (ADR-008's "credits model actual cost" logic cuts both
+ * ways). Mirrors debitCredits's shape (same "caller owns the transaction" contract) but adds
+ * back instead of subtracting, and is written as unconditional — the caller is responsible for
+ * calling this at most once per render job (render_jobs.refunded_at is the guard; see
+ * repositories/render_jobs.ts's `claimTerminalState`).
+ */
+export async function refundCredits(
+  executor: Pick<PoolClient, "query">,
+  userId: string,
+  amount: number,
+  refId?: string,
+): Promise<void> {
+  await executor.query("UPDATE users SET credits_balance = credits_balance + $1, updated_at = now() WHERE id = $2", [
+    amount,
+    userId,
+  ]);
+  await executor.query("INSERT INTO credits_ledger (user_id, delta, reason, ref_id) VALUES ($1, $2, $3, $4)", [
+    userId,
+    amount,
+    "render_refund",
     refId ?? null,
   ]);
 }

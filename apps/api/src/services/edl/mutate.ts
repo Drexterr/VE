@@ -13,7 +13,7 @@ export type PerformOperationResult = { edl: EDL; edlVersionId: string };
  */
 export async function performOperation(params: {
   projectId: string;
-  actor: "agent" | "user";
+  actor: "agent" | "user" | "mcp";
   rawOperation: unknown;
   reasoning?: string;
 }): Promise<PerformOperationResult> {

@@ -1,6 +1,8 @@
 import { Router } from "express";
 import { emptyEDL } from "@reels/edl-schema";
 import { asyncHandler } from "../middleware/async-handler.js";
+import { requireAuth } from "../middleware/require-auth.js";
+import { requireProjectOwner } from "../middleware/require-project-owner.js";
 import { getCurrentEDL } from "../repositories/edl.js";
 import { AiCutoutRequestError, InsufficientCreditsError, requestAiCutout } from "../services/ai-cutout/request.js";
 import { getHistory, revertToVersion, VersionNotFoundError } from "../services/edl/history.js";
@@ -8,8 +10,19 @@ import { InvalidOperationInputError, performOperation } from "../services/edl/mu
 
 export const edlRouter = Router();
 
+// Applied per-route, not as edlRouter.use("/:projectId", ...) — this router shares the
+// "/projects" app-level mount prefix with agentRouter/aiCutoutRouter/referenceRouter (app.ts).
+// A router-level `.use(path, ...)` prefix-matches broadly (e.g. "/:projectId" matches
+// "/xyz/edits" too, not just this router's own "/xyz/edl" routes) and would redundantly run
+// this router's ownership check for requests actually headed to those sibling routers before
+// falling through — harmless here (same auth mechanism, same end result) but needless double
+// DB lookups per request, and the pattern that *did* cause a real bug for media/analysis
+// (ADR-017) when the sibling router used a different auth mechanism. Per-route is unambiguous.
+const ownerGate = [requireAuth, requireProjectOwner("projectId")] as const;
+
 edlRouter.get(
   "/:projectId/edl",
+  ...ownerGate,
   asyncHandler(async (req, res) => {
     const current = await getCurrentEDL(req.params.projectId);
     res.json(current?.edl ?? emptyEDL());
@@ -20,9 +33,16 @@ edlRouter.get(
 // (DECISIONS.md ADR-010) — there is no separate "human" code path.
 edlRouter.patch(
   "/:projectId/edl",
+  ...ownerGate,
   asyncHandler(async (req, res) => {
     try {
-      const { operation } = req.body ?? {};
+      const { operation, actor: rawActor, reasoning } = req.body ?? {};
+      const actor: "agent" | "user" | "mcp" =
+        rawActor === "mcp" || rawActor === "agent" ? rawActor : "user";
+
+      if (actor === "mcp" && (!reasoning || typeof reasoning !== "string" || !reasoning.trim())) {
+        return res.status(400).json({ error: "reasoning is required for MCP mutations" });
+      }
 
       // ADR-009: this one tool has paid, async side effects a plain performOperation call
       // doesn't — routed through the same requestAiCutout wrapper the agent loop uses, so manual
@@ -32,15 +52,17 @@ edlRouter.patch(
           projectId: req.params.projectId,
           clipId: operation.clip_id,
           settings: operation.settings,
-          actor: "user",
+          actor,
+          reasoning,
         });
         return res.status(202).json(result);
       }
 
       const result = await performOperation({
         projectId: req.params.projectId,
-        actor: "user",
+        actor,
         rawOperation: operation,
+        reasoning,
       });
       res.json(result);
     } catch (err) {
@@ -58,6 +80,7 @@ edlRouter.patch(
 // current_edl_version_id (ARCHITECTURE.md's "The EDL") — no new mutation is created.
 edlRouter.get(
   "/:projectId/edl/history",
+  ...ownerGate,
   asyncHandler(async (req, res) => {
     res.json(await getHistory(req.params.projectId));
   }),
@@ -65,6 +88,7 @@ edlRouter.get(
 
 edlRouter.post(
   "/:projectId/edl/revert",
+  ...ownerGate,
   asyncHandler(async (req, res) => {
     const { edl_version_id } = req.body ?? {};
     if (!edl_version_id) return res.status(400).json({ error: "edl_version_id is required" });

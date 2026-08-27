@@ -2,7 +2,7 @@ import { pool } from "../db/pool.js";
 import { toJsonb } from "../db/json.js";
 import type { EDL } from "@reels/edl-schema";
 
-export type EDLVersionRow = { id: string; project_id: string; edl: EDL; created_by: "agent" | "user" };
+export type EDLVersionRow = { id: string; project_id: string; edl: EDL; created_by: "agent" | "user" | "mcp" };
 
 export async function getCurrentEDL(projectId: string): Promise<EDLVersionRow | null> {
   const { rows } = await pool.query<EDLVersionRow>(
@@ -15,7 +15,7 @@ export async function getCurrentEDL(projectId: string): Promise<EDLVersionRow | 
   return rows[0] ?? null;
 }
 
-export type EDLVersionSummary = { id: string; created_by: "agent" | "user"; created_at: string };
+export type EDLVersionSummary = { id: string; created_by: "agent" | "user" | "mcp"; created_at: string };
 
 // FR-10 (undo/redo): every version is already immutable and append-only (ADR-001/005) — history
 // is just listing them, and reverting is just repointing current_edl_version_id, per
@@ -38,7 +38,7 @@ export async function getEDLVersionForProject(projectId: string, versionId: stri
 }
 
 export type OperationLogEntry = {
-  actor: "agent" | "user";
+  actor: "agent" | "user" | "mcp";
   tool: string;
   args: unknown;
   reasoning: string | null;
@@ -69,7 +69,7 @@ export async function listRecentOperations(projectId: string, limit: number): Pr
 export async function commitEDLVersion(params: {
   projectId: string;
   edl: EDL;
-  actor: "agent" | "user";
+  actor: "agent" | "user" | "mcp";
   tool: string;
   args: unknown;
   reasoning?: string;

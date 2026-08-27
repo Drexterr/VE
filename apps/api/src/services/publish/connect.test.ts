@@ -31,10 +31,14 @@ class FakeInstagramClient implements InstagramClient {
 }
 
 describe("buildInstagramOAuthUrl", () => {
-  it("includes the user id as state and the required publish scope", () => {
-    const url = new URL(buildInstagramOAuthUrl("user-123"));
+  // ADR-017: the caller (routes/publish.ts) is responsible for passing an already-*signed*
+  // state token (services/auth/tokens.ts's signOAuthState) — this function just plumbs whatever
+  // string it's given into the `state` param, so this test uses an opaque string rather than a
+  // real signed token to keep the two concerns (URL building vs. signing) tested separately.
+  it("passes the given state token through and sets the required publish scope", () => {
+    const url = new URL(buildInstagramOAuthUrl("signed-state-token"));
     expect(url.hostname).toBe("www.facebook.com");
-    expect(url.searchParams.get("state")).toBe("user-123");
+    expect(url.searchParams.get("state")).toBe("signed-state-token");
     expect(url.searchParams.get("scope")).toContain("instagram_business_content_publish");
     expect(url.searchParams.get("response_type")).toBe("code");
   });

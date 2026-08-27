@@ -58,6 +58,7 @@ async function expandAddCaptionTrack(
   projectId: string,
   input: { track_id: string; media_id: string; style_preset: string },
   reasoning: string | undefined,
+  actor: "agent" | "mcp" = "agent",
 ): Promise<PerformOperationResult[]> {
   const analysis = await getMediaAnalysis(input.media_id);
   const words = (analysis?.transcript as Word[] | null) ?? [];
@@ -71,7 +72,7 @@ async function expandAddCaptionTrack(
     results.push(
       await performOperation({
         projectId,
-        actor: "agent",
+        actor,
         rawOperation: { tool: "add_text_overlay", track_id: input.track_id, clip },
         reasoning,
       }),
@@ -84,6 +85,7 @@ async function expandSyncCutsToBeat(
   projectId: string,
   input: { track_id: string; media_id: string },
   reasoning: string | undefined,
+  actor: "agent" | "mcp" = "agent",
 ): Promise<PerformOperationResult[]> {
   const analysis = await getMediaAnalysis(input.media_id);
   const beats = (analysis?.beats as { beat_times_sec: number[] } | null)?.beat_times_sec ?? [];
@@ -102,7 +104,7 @@ async function expandSyncCutsToBeat(
     results.push(
       await performOperation({
         projectId,
-        actor: "agent",
+        actor,
         rawOperation: { tool: "move_clip", clip_id: clip.id, new_start_time_sec: snapped },
         reasoning,
       }),
@@ -121,6 +123,7 @@ export async function expandCompoundTool(
   toolName: string,
   input: unknown,
   reasoning: string | undefined,
+  actor: "agent" | "mcp" = "agent",
 ): Promise<PerformOperationResult[]> {
   const args = (typeof input === "object" && input !== null ? input : {}) as Record<string, unknown>;
 
@@ -132,6 +135,7 @@ export async function expandCompoundTool(
       projectId,
       { track_id: args.track_id, media_id: args.media_id, style_preset: args.style_preset },
       reasoning,
+      actor,
     );
   }
 
@@ -139,7 +143,7 @@ export async function expandCompoundTool(
     if (typeof args.track_id !== "string" || typeof args.media_id !== "string") {
       throw new CompoundToolError("sync_cuts_to_beat requires track_id, media_id");
     }
-    return expandSyncCutsToBeat(projectId, { track_id: args.track_id, media_id: args.media_id }, reasoning);
+    return expandSyncCutsToBeat(projectId, { track_id: args.track_id, media_id: args.media_id }, reasoning, actor);
   }
 
   throw new CompoundToolError(`unknown compound tool: ${toolName}`);

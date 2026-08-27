@@ -58,11 +58,19 @@ export function buildUserPrompt(params: {
     const scenes = (analysis?.scenes as Array<{ start_sec: number; end_sec: number }> | null) ?? [];
     const beats = analysis?.beats as { tempo_bpm: number; beat_times_sec: number[] } | null;
     const faces = (analysis?.faces as Array<{ track_id: string }> | null) ?? [];
+    // Real per-scene classification (talking_head/action/b_roll/static — see services/ml's
+    // vision_tags.py) as of ADR-020; previously every clip's `tags` field said "b_roll" for its
+    // whole duration and, worse, wasn't even read here — the agent had no visual-content signal
+    // at all beyond scene boundaries and a transcript.
+    const tags = (analysis?.tags as Array<{ start_sec: number; end_sec: number; tag: string }> | null) ?? [];
     const transcriptText = transcript.map((w) => w.word).join(" ");
     return [
       `media_id: ${m.id}`,
       `duration_sec: ${m.duration_sec ?? "unknown"}`,
       `scenes: ${JSON.stringify(scenes)}`,
+      tags.length > 0
+        ? `visual content per scene: ${tags.map((t) => `[${t.start_sec}-${t.end_sec}s: ${t.tag}]`).join(", ")}`
+        : "visual content per scene: not yet classified",
       `transcript: ${transcriptText || "(no speech detected)"}`,
       beats
         ? `beat grid: ~${Math.round(beats.tempo_bpm)} BPM, ${beats.beat_times_sec.length} beats detected — sync_cuts_to_beat can use this media_id`

@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { pool } from "../db/pool.js";
 import { toJsonb } from "../db/json.js";
 import { uploadFile } from "../services/storage.js";
+import { signAccessToken } from "../services/auth/tokens.js";
 
 const API_URL = process.env.API_URL ?? "http://localhost:4000";
 const N = Number(process.argv[2] ?? 8);
@@ -71,11 +72,11 @@ async function seedProjectWithClip(userId: string, mediaKey: string): Promise<st
 
 type JobResult = { projectId: string; renderJobId: string | null; status: string; latencyMs: number; error?: string };
 
-async function runOneRender(projectId: string): Promise<JobResult> {
+async function runOneRender(projectId: string, authHeader: Record<string, string>): Promise<JobResult> {
   const startedAt = Date.now();
   const createRes = await fetch(`${API_URL}/projects/${projectId}/renders`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeader },
     body: JSON.stringify({ export_settings: { preview: true } }),
   });
   if (!createRes.ok) {
@@ -86,7 +87,7 @@ async function runOneRender(projectId: string): Promise<JobResult> {
   const POLL_INTERVAL_MS = 1000;
   const TIMEOUT_MS = 5 * 60 * 1000;
   while (Date.now() - startedAt < TIMEOUT_MS) {
-    const statusRes = await fetch(`${API_URL}/renders/${renderJobId}`);
+    const statusRes = await fetch(`${API_URL}/renders/${renderJobId}`, { headers: authHeader });
     const job = await statusRes.json();
     if (job.status === "completed" || job.status === "failed") {
       return { projectId, renderJobId, status: job.status, latencyMs: Date.now() - startedAt, error: job.error_msg ?? undefined };
@@ -119,9 +120,13 @@ async function main() {
 
   const userId = await seedUser(N * 10 + 100); // PREVIEW_RENDER_COST_CREDITS=2 each, generous headroom
   const projectIds = await Promise.all(Array.from({ length: N }, () => seedProjectWithClip(userId, mediaKey)));
+  // Every render route now requires a real bearer token (ADR-017) — signed directly rather than
+  // going through POST /auth/signup, since this script already has DB access and a real
+  // password isn't otherwise needed for a synthetic load-test user.
+  const authHeader = { Authorization: `Bearer ${signAccessToken(userId)}` };
 
   const wallStart = Date.now();
-  const results = await Promise.all(projectIds.map((id) => runOneRender(id)));
+  const results = await Promise.all(projectIds.map((id) => runOneRender(id, authHeader)));
   const wallElapsedMs = Date.now() - wallStart;
 
   const succeeded = results.filter((r) => r.status === "completed");

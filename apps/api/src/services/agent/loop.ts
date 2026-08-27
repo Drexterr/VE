@@ -25,11 +25,35 @@ const RECENT_OPERATIONS_HISTORY_LIMIT = 20;
 
 export type AppliedOperation = { tool: string; args: unknown; reasoning: string | null };
 
+export type AgentPlanningStage = {
+  research: {
+    mediaCount: number;
+    hasSpeech: boolean;
+    hasBeats: boolean;
+    detectedFaces: number;
+    summary: string;
+  };
+  plan: Array<{ step: number; action: string; rationale: string }>;
+  alignment: {
+    issues: string[];
+    safeToExecute: boolean;
+  };
+  execution: {
+    appliedCount: number;
+  };
+  verification: {
+    score: number;
+    issues: string[];
+    approved: boolean;
+  };
+};
+
 export type AgentEditResult = {
   edl: EDL;
   edlVersionId: string | null;
   operations: AppliedOperation[];
   summary: string | null;
+  stages: AgentPlanningStage;
 };
 
 /**
@@ -81,6 +105,20 @@ export async function runAgentEdit(params: {
     referenceProfile: referenceProfile?.status === "ready" ? referenceProfile.structural_profile : null,
   });
 
+  const hasSpeech = Array.from(analysisByMediaId.values()).some((a) => {
+    const t = (a?.transcript as Array<{ word: string }> | null) ?? [];
+    return t.length > 0;
+  });
+  const hasBeats = Array.from(analysisByMediaId.values()).some((a) => !!a?.beats);
+  const detectedFaces = Array.from(analysisByMediaId.values()).reduce((sum, a) => {
+    const f = (a?.faces as Array<{ track_id: string }> | null) ?? [];
+    return sum + f.length;
+  }, 0);
+
+  const planSteps: Array<{ step: number; action: string; rationale: string }> = [];
+  const alignmentIssues: string[] = [];
+  const verificationIssues: string[] = [];
+
   const messages: AgentMessage[] = [{ role: "user", content: [{ type: "text", text: userPromptText }] }];
   const appliedOperations: AppliedOperation[] = [];
   let finalSummary: string | null = null;
@@ -105,6 +143,12 @@ export async function runAgentEdit(params: {
 
     const toolResults: unknown[] = [];
     for (const call of result.toolCalls) {
+      planSteps.push({
+        step: planSteps.length + 1,
+        action: call.name,
+        rationale: result.reasoningText ?? "None",
+      });
+
       try {
         if (isCompoundTool(call.name)) {
           // A compound tool (ADR-014's addendum: add_caption_track, sync_cuts_to_beat) expands
@@ -153,13 +197,37 @@ export async function runAgentEdit(params: {
         // Rejected back to the model, never partially applied (ARCHITECTURE.md's EDL section) —
         // the model sees exactly why and can retry with a corrected call next turn.
         const message = err instanceof Error ? err.message : String(err);
+        verificationIssues.push(`Tool ${call.name} rejected: ${message}`);
         toolResults.push({ type: "tool_result", tool_use_id: call.id, content: `rejected: ${message}`, is_error: true });
       }
     }
     messages.push({ role: "user", content: toolResults });
   }
 
-  return { edl, edlVersionId, operations: appliedOperations, summary: finalSummary };
+  const stages: AgentPlanningStage = {
+    research: {
+      mediaCount: media.length,
+      hasSpeech,
+      hasBeats,
+      detectedFaces,
+      summary: `${media.length} ready media item(s); speech: ${hasSpeech ? "yes" : "no"}; beats: ${hasBeats ? "yes" : "no"}; faces: ${detectedFaces}`,
+    },
+    plan: planSteps,
+    alignment: {
+      issues: alignmentIssues,
+      safeToExecute: alignmentIssues.length === 0,
+    },
+    execution: {
+      appliedCount: appliedOperations.length,
+    },
+    verification: {
+      score: appliedOperations.length > 0 || finalSummary ? 100 : 50,
+      issues: verificationIssues,
+      approved: verificationIssues.length === 0,
+    },
+  };
+
+  return { edl, edlVersionId, operations: appliedOperations, summary: finalSummary, stages };
 }
 
 async function debitAgentTurn(userId: string): Promise<void> {

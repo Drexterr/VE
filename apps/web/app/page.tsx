@@ -17,6 +17,7 @@ import {
   SparklesIcon,
   UndoIcon,
   UploadIcon,
+  XCircleIcon,
 } from "@/components/ui/icons";
 import {
   api,
@@ -27,7 +28,9 @@ import {
   type PublishJob,
   type ReferenceProfile,
   type RenderJob,
+  type User,
 } from "@/lib/api-client";
+import { clearToken, getToken, setToken } from "@/lib/auth";
 import { formatBytes, formatDurationSec, formatMs, mediaDisplayName, shortId } from "@/lib/format";
 
 const IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff"]);
@@ -42,7 +45,18 @@ function isImageMedia(storageKey: string): boolean {
 // (ADR-010). Waveform display and ripple/roll trim modes are explicitly deferred (see
 // components/timeline/Timeline.tsx and ROADMAP.md).
 export default function Home() {
-  const [userId, setUserId] = useState("");
+  // ADR-017: auth replaced the old "paste your dev user id" flow — a real session (user +
+  // bearer token) is required before any project data loads. `authChecked` distinguishes "we
+  // haven't looked yet" from "we looked and there's no valid session," so the login form
+  // doesn't flash before a stored token has had a chance to be validated against GET /auth/me.
+  const [user, setUser] = useState<User | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [project, setProject] = useState<Project | null>(null);
   const [media, setMedia] = useState<Media[]>([]);
   const [presets, setPresets] = useState<Preset[]>([]);
@@ -61,17 +75,30 @@ export default function Home() {
   const [publishCaption, setPublishCaption] = useState("");
 
   useEffect(() => {
-    setUserId(localStorage.getItem("dev_user_id") ?? "");
-    api.listPresets().then(setPresets).catch(() => {});
+    const token = getToken();
+    // Both branches route through the same .finally() rather than calling setAuthChecked(true)
+    // synchronously in the no-token branch — react-hooks/set-state-in-effect flags a direct
+    // synchronous setState call in an effect body even for a one-time init like this.
+    const check = token ? api.me().then(setUser).catch(() => {}) : Promise.resolve();
+    check.finally(() => setAuthChecked(true));
 
     // Phase 4: GET /auth/instagram/callback redirects back here with one of these params.
-    const params = new URLSearchParams(window.location.search);
-    if (params.has("instagram_connected")) setInstagramConnected("connected");
-    if (params.has("instagram_connect_error")) setInstagramConnected("error");
-    if (params.has("instagram_connected") || params.has("instagram_connect_error")) {
-      window.history.replaceState({}, "", window.location.pathname);
-    }
+    // Deferred a tick (react-hooks/set-state-in-effect: no synchronous setState in an effect
+    // body) — same reasoning as the auth check above.
+    queueMicrotask(() => {
+      const params = new URLSearchParams(window.location.search);
+      if (params.has("instagram_connected")) setInstagramConnected("connected");
+      if (params.has("instagram_connect_error")) setInstagramConnected("error");
+      if (params.has("instagram_connected") || params.has("instagram_connect_error")) {
+        window.history.replaceState({}, "", window.location.pathname);
+      }
+    });
   }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    api.listPresets().then(setPresets).catch(() => {});
+  }, [user]);
 
   useEffect(() => {
     if (!project) return;
@@ -84,7 +111,7 @@ export default function Home() {
   }, [project]);
 
   useEffect(() => {
-    if (!render || render.status === "completed" || render.status === "failed") return;
+    if (!render || render.status === "completed" || render.status === "failed" || render.status === "cancelled") return;
     const interval = setInterval(() => {
       api.getRender(render.id).then(setRender).catch(() => {});
     }, 2000);
@@ -99,10 +126,31 @@ export default function Home() {
     return () => clearInterval(interval);
   }, [publishJob]);
 
+  async function handleAuthSubmit() {
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      const { user: loggedInUser, token } = authMode === "signup" ? await api.signup(authEmail, authPassword) : await api.login(authEmail, authPassword);
+      setToken(token);
+      setUser(loggedInUser);
+      setAuthPassword("");
+    } catch (e) {
+      setAuthError(String(e));
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  function handleLogout() {
+    clearToken();
+    setUser(null);
+    setProject(null);
+  }
+
   async function handleCreateProject() {
     setError(null);
     try {
-      const p = await api.createProject(userId, `Project ${new Date().toLocaleString()}`);
+      const p = await api.createProject(`Project ${new Date().toLocaleString()}`);
       setProject(p);
     } catch (e) {
       setError(String(e));
@@ -190,6 +238,47 @@ export default function Home() {
     }
   }
 
+  // ADR-024: a 202 here means the flag is raised, not that the render has actually stopped —
+  // the existing polling effect above keeps refreshing `render` until the worker finalizes it
+  // (status flips to "cancelled"), so this just reflects cancel_requested immediately for
+  // instant UI feedback ("cancelling...") rather than waiting for the next poll tick.
+  async function handleCancelRender() {
+    if (!render) return;
+    setError(null);
+    try {
+      setRender(await api.cancelRender(render.id));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  // A fresh, separately-credited attempt — not a free redo (the failed attempt's credits were
+  // already refunded when it failed). Reuses the same render_jobs id, so the polling effect
+  // above picks it straight back up.
+  async function handleRetryRender() {
+    if (!render) return;
+    setError(null);
+    try {
+      setRender(await api.retryRender(render.id));
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  // Fetches the OAuth URL via the normal authenticated request() path, then does the top-level
+  // navigation itself — a bearer token can't ride along on a plain <a href> click, and putting
+  // it in a query string instead would leak it into the URL/browser history (see the route's
+  // own comment in apps/api/src/routes/publish.ts).
+  async function handleConnectInstagram() {
+    setError(null);
+    try {
+      const { url } = await api.getInstagramConnectUrl();
+      window.location.href = url;
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   // Phase 4 (SRD §9): only reachable once a render has actually completed — the route itself
   // also validates this (and the Reels duration cap, and the connection, and the rate limit)
   // server-side, this is just an early, friendlier check.
@@ -226,46 +315,93 @@ export default function Home() {
             </div>
             <span className="text-base font-semibold text-gray-900">Reels AI Editor</span>
           </div>
-          {project && (
-            <div className="flex items-center gap-2 rounded-full border border-gray-200 bg-gray-50 px-3 py-1.5 text-xs text-gray-500">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              <span className="font-medium text-gray-700">{project.name}</span>
-              <span className="text-gray-300">·</span>
-              <span className="font-mono">{shortId(project.id)}</span>
-            </div>
-          )}
+          <div className="flex items-center gap-3">
+            {project && (
+              <div className="flex items-center gap-2 rounded-full border border-gray-200 bg-gray-50 px-3 py-1.5 text-xs text-gray-500">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                <span className="font-medium text-gray-700">{project.name}</span>
+                <span className="text-gray-300">·</span>
+                <span className="font-mono">{shortId(project.id)}</span>
+              </div>
+            )}
+            {user && (
+              <div className="flex items-center gap-2 text-xs text-gray-500">
+                <span>{user.email}</span>
+                <Button variant="ghost" size="sm" onClick={handleLogout}>
+                  Log out
+                </Button>
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-7xl px-6 py-8">
-        {!project && (
+        {authChecked && !user && (
           <div className="mx-auto max-w-md">
             <Card className="p-6">
               <SectionHeader
                 icon={<FilmIcon className="h-4 w-4" />}
-                title="Start a new project"
-                subtitle="Enter your dev user id to create a project and open the editor."
+                title={authMode === "login" ? "Log in" : "Create an account"}
+                subtitle={authMode === "login" ? "Log in to open your projects." : "Sign up to start a new project."}
               />
-              <label className="mb-1.5 block text-xs text-gray-500">
-                Dev user id — run <code className="rounded bg-gray-100 px-1 py-0.5 text-[11px]">npm run seed:dev-user --workspace apps/api</code> once
-                to get one
-              </label>
-              <Input
-                value={userId}
-                onChange={(e) => {
-                  setUserId(e.target.value);
-                  localStorage.setItem("dev_user_id", e.target.value);
+              <div className="flex flex-col gap-2">
+                <Input
+                  type="email"
+                  value={authEmail}
+                  onChange={(e) => setAuthEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  disabled={authBusy}
+                />
+                <Input
+                  type="password"
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && handleAuthSubmit()}
+                  placeholder={authMode === "signup" ? "password (min. 8 characters)" : "password"}
+                  disabled={authBusy}
+                />
+              </div>
+              <Button
+                variant="primary"
+                className="mt-3 w-full"
+                disabled={!authEmail.trim() || !authPassword.trim()}
+                loading={authBusy}
+                onClick={handleAuthSubmit}
+              >
+                {authMode === "login" ? "Log in" : "Sign up"}
+              </Button>
+              <button
+                className="mt-3 w-full text-center text-xs text-gray-500 underline"
+                onClick={() => {
+                  setAuthMode(authMode === "login" ? "signup" : "login");
+                  setAuthError(null);
                 }}
-                placeholder="user id (uuid)"
-              />
-              <Button variant="primary" className="mt-3 w-full" disabled={!userId} onClick={handleCreateProject}>
+              >
+                {authMode === "login" ? "Need an account? Sign up" : "Already have an account? Log in"}
+              </button>
+              {authError && (
+                <p className="mt-3 flex items-center gap-1.5 text-xs text-red-600">
+                  <AlertCircleIcon className="h-3.5 w-3.5 shrink-0" />
+                  {authError}
+                </p>
+              )}
+            </Card>
+          </div>
+        )}
+
+        {user && !project && (
+          <div className="mx-auto max-w-md">
+            <Card className="p-6">
+              <SectionHeader icon={<FilmIcon className="h-4 w-4" />} title="Start a new project" subtitle={`Signed in as ${user.email}.`} />
+              <Button variant="primary" className="w-full" onClick={handleCreateProject}>
                 Create project
               </Button>
             </Card>
           </div>
         )}
 
-        {project && (
+        {user && project && (
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-[360px_1fr] lg:items-start">
             <aside className="flex flex-col gap-6">
               <Card className="p-5">
@@ -293,9 +429,18 @@ export default function Home() {
                   <ul className="mt-4 flex flex-col gap-2">
                     {media.map((m) => (
                       <li key={m.id} className="flex items-center gap-2.5 rounded-lg border border-gray-100 bg-gray-50 px-2.5 py-2">
-                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-white text-gray-400 ring-1 ring-gray-200">
-                          {isImageMedia(m.storage_key) ? <ImageIcon className="h-3.5 w-3.5" /> : <FilmIcon className="h-3.5 w-3.5" />}
-                        </div>
+                        {m.thumbnail_url ? (
+                          // eslint-disable-next-line @next/next/no-img-element -- a presigned S3/MinIO URL, not a static asset next/image can optimize
+                          <img
+                            src={m.thumbnail_url}
+                            alt=""
+                            className="h-7 w-7 shrink-0 rounded-md object-cover ring-1 ring-gray-200"
+                          />
+                        ) : (
+                          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-white text-gray-400 ring-1 ring-gray-200">
+                            {isImageMedia(m.storage_key) ? <ImageIcon className="h-3.5 w-3.5" /> : <FilmIcon className="h-3.5 w-3.5" />}
+                          </div>
+                        )}
                         <div className="min-w-0 flex-1">
                           <p className="truncate text-xs font-medium text-gray-700">{mediaDisplayName(m.storage_key)}</p>
                           {m.error_msg && <p className="truncate text-[11px] text-red-500">{m.error_msg}</p>}
@@ -434,6 +579,29 @@ export default function Home() {
                       {render.export_settings?.preview && <span className="text-gray-400">preview quality</span>}
                       {render.error_msg && <span className="text-red-500">{render.error_msg}</span>}
                     </div>
+                    {(render.status === "queued" || render.status === "processing") && (
+                      <div className="flex items-center gap-2">
+                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-gray-100">
+                          <div
+                            className="h-full rounded-full bg-indigo-500 transition-all"
+                            style={{ width: `${render.progress}%` }}
+                          />
+                        </div>
+                        <span className="shrink-0 text-[11px] text-gray-400">
+                          {render.cancel_requested ? "cancelling…" : (render.stage ?? "starting").replace(/_/g, " ")}
+                        </span>
+                        <Button variant="ghost" size="sm" onClick={handleCancelRender} disabled={render.cancel_requested}>
+                          <XCircleIcon className="h-3.5 w-3.5" />
+                          Cancel
+                        </Button>
+                      </div>
+                    )}
+                    {render.status === "failed" && (
+                      <Button variant="secondary" size="sm" onClick={handleRetryRender}>
+                        <PlayIcon className="h-3.5 w-3.5" />
+                        Retry (re-charges credits)
+                      </Button>
+                    )}
                     {render.status === "completed" && render.download_url && (
                       <>
                         <video
@@ -471,12 +639,10 @@ export default function Home() {
                   subtitle="Requires a Meta Developer App cleared through App Review — not something this environment has; the connect/publish flow below is real but will only work end-to-end against real Meta credentials."
                 />
                 <div className="flex flex-wrap items-center gap-2">
-                  <a href={api.instagramConnectUrl(project.user_id)}>
-                    <Button size="sm">
-                      <InstagramIcon className="h-3.5 w-3.5" />
-                      Connect Instagram
-                    </Button>
-                  </a>
+                  <Button size="sm" onClick={handleConnectInstagram}>
+                    <InstagramIcon className="h-3.5 w-3.5" />
+                    Connect Instagram
+                  </Button>
                   {instagramConnected === "connected" && <StatusBadge status="ready" />}
                   {instagramConnected === "error" && <StatusBadge status="failed" />}
                 </div>

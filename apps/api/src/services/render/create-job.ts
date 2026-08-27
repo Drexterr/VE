@@ -4,6 +4,7 @@ import { getCurrentEDL } from "../../repositories/edl.js";
 import type { RenderJobRow } from "../../repositories/render_jobs.js";
 import { renderQueue } from "../../queue/index.js";
 import { debitCredits, InsufficientCreditsError, PREVIEW_RENDER_COST_CREDITS, RENDER_COST_CREDITS } from "../credits.js";
+import { RENDER_JOB_QUEUE_OPTS } from "./queue-options.js";
 
 export { InsufficientCreditsError };
 
@@ -43,7 +44,7 @@ export async function createRenderJobWithCredits(params: {
     await debitCredits(client, params.userId, cost, "render", job.id);
     await client.query("COMMIT");
 
-    await renderQueue.add("render", { render_job_id: job.id });
+    await renderQueue.add("render", { render_job_id: job.id }, RENDER_JOB_QUEUE_OPTS);
     return job;
   } catch (err) {
     await client.query("ROLLBACK");
