@@ -84,7 +84,7 @@ describe("Reels MCP Server", () => {
       }
     });
 
-    it("passes actor: 'mcp' and reasoning on patchEdl", async () => {
+    it("sends reasoning but no actor field on patchEdl — actor is derived server-side from the PAT, never client-supplied", async () => {
       const client = new ApiClient("http://api.test", "pat_test_secret");
       const mockFetch = vi.fn().mockResolvedValue({
         ok: true,
@@ -103,11 +103,7 @@ describe("Reels MCP Server", () => {
         "http://api.test/projects/proj-1/edl",
         expect.objectContaining({
           method: "PATCH",
-          body: JSON.stringify({
-            operation: op,
-            reasoning,
-            actor: "mcp",
-          }),
+          body: JSON.stringify({ operation: op, reasoning }),
         }),
       );
     });

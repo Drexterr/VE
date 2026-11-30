@@ -24,6 +24,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
   if (token.startsWith("pat_")) {
     try {
       req.userId = await verifyPAT(token);
+      req.authMethod = "pat";
       next();
       return;
     } catch (err) {
@@ -38,6 +39,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 
   try {
     req.userId = verifyAccessToken(token);
+    req.authMethod = "jwt";
     next();
   } catch (err) {
     if (err instanceof InvalidJwtError) {

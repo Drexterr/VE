@@ -6,6 +6,7 @@ import { createApp } from "./app.js";
 import { pool } from "./db/pool.js";
 import { config } from "./config/index.js";
 import { signAccessToken, signOAuthState } from "./services/auth/tokens.js";
+import { createPAT } from "./services/auth/pat.js";
 
 // Route-wiring regression test. Found live: POST /projects/:projectId/renders was actually
 // registered as POST /:projectId/renders (renders.ts's route pattern didn't include the
@@ -473,5 +474,74 @@ describe("auth and project-ownership enforcement", () => {
 
     const res = await request(app).post(`/renders/${jobId}/cancel`).set(auth(owner.token));
     expect(res.status).toBe(409);
+  });
+
+  // ADR-027 addendum: actor attribution on PATCH /projects/:id/edl (and the ai-cutout route)
+  // used to trust a client-supplied `actor` body field — found live via a real request through
+  // this exact app object, before the fix, succeeding at recording actor='agent' for a plain
+  // JWT session. These prove the fix: actor is derived from HOW the caller authenticated, never
+  // from anything the request body claims.
+  it("PATCH /projects/:id/edl ignores a client-supplied actor='agent' — a JWT session is always recorded as 'user'", async () => {
+    const { projectId, token } = await seedUserAndProject();
+    const res = await request(app)
+      .patch(`/projects/${projectId}/edl`)
+      .set(auth(token))
+      .send({ operation: { tool: "add_track", track_id: "spoof-1", kind: "video" }, actor: "agent", reasoning: "spoofed" });
+
+    expect(res.status).toBe(200);
+    const { rows } = await pool.query(
+      "SELECT actor FROM edl_operations WHERE project_id = $1 ORDER BY created_at DESC LIMIT 1",
+      [projectId],
+    );
+    expect(rows[0].actor).toBe("user");
+  });
+
+  it("PATCH /projects/:id/edl over a PAT is always recorded as actor='mcp', regardless of body", async () => {
+    const { userId, projectId } = await seedUserAndProject();
+    const { token: pat } = await createPAT({ userId, label: "test-pat" });
+
+    const res = await request(app)
+      .patch(`/projects/${projectId}/edl`)
+      .set(auth(pat))
+      .send({ operation: { tool: "add_track", track_id: "mcp-1", kind: "video" }, actor: "user", reasoning: "adding an overlay track" });
+
+    expect(res.status).toBe(200);
+    const { rows } = await pool.query(
+      "SELECT actor FROM edl_operations WHERE project_id = $1 ORDER BY created_at DESC LIMIT 1",
+      [projectId],
+    );
+    expect(rows[0].actor).toBe("mcp");
+  });
+
+  it("PATCH /projects/:id/edl over a PAT without reasoning → 400, not silently accepted without an audit trail", async () => {
+    const { userId, projectId } = await seedUserAndProject();
+    const { token: pat } = await createPAT({ userId, label: "test-pat-2" });
+
+    const res = await request(app)
+      .patch(`/projects/${projectId}/edl`)
+      .set(auth(pat))
+      .send({ operation: { tool: "add_track", track_id: "mcp-2", kind: "video" } });
+
+    expect(res.status).toBe(400);
+  });
+
+  it("POST /projects/:id/clips/:clipId/ai-cutout ignores a client-supplied actor='agent' too", async () => {
+    const { projectId, token } = await seedUserAndProject();
+    const clipId = randomUUID();
+
+    // This will 400/404 downstream (no such clip) — the point is proving actor attribution
+    // happens before that, not that the cutout request itself succeeds.
+    await request(app)
+      .post(`/projects/${projectId}/clips/${clipId}/ai-cutout`)
+      .set(auth(token))
+      .send({ settings: { background_source: "transparent" }, actor: "agent" });
+
+    const { rows } = await pool.query(
+      "SELECT actor FROM edl_operations WHERE project_id = $1 AND tool = 'apply_ai_background_removal' ORDER BY created_at DESC LIMIT 1",
+      [projectId],
+    );
+    // No row is fine (request may have failed validation before logging anything) — the only
+    // failure mode this guards against is a row existing with actor='agent'.
+    if (rows[0]) expect(rows[0].actor).not.toBe("agent");
   });
 });

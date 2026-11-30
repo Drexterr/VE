@@ -1053,27 +1053,133 @@ Every mutating tool requires a non-empty `reasoning` parameter (ADR-005).
 External Claude clients operate through the user's Claude subscription via MCP stdio — no
 `ANTHROPIC_API_KEY` is required by the backend for this path.
 
+**Found live, fixed before this landed for real**: the first version of `PATCH
+/projects/:id/edl` (and the sibling `POST /:projectId/clips/:clipId/ai-cutout` route) derived
+`actor` from a client-supplied request body field (`rawActor === "mcp" ? "mcp" : ...`) instead of
+from how the caller authenticated. Proven live: a plain JWT-authenticated web session sending
+`{ actor: "agent" }` in the body was accepted (200) and recorded in `edl_operations.actor` as
+`'agent'` — anyone with browser dev tools open could forge the audit trail this ADR exists to
+extend, exactly the class of bug ADR-017 already has a name for ("never trust a client-supplied
+X"). Fixed by having `requireAuth` record `req.authMethod: "jwt" | "pat"` (the only trustworthy
+signal — a PAT can only mean an MCP client, since the in-house agent never reaches this HTTP
+route at all; it calls `performOperation` directly with `"agent"` hardcoded in `loop.ts`) and
+deriving `actor` from that field server-side in both routes, ignoring the request body entirely.
+`apps/mcp-server`'s own client no longer sends an `actor` field either, so nothing about its
+shape implies the server still reads it.
+
 **Why:** Allows users to drive the editor directly from Claude Desktop using their own subscription,
 without duplicating domain logic or compromising validation, authorization, or audit trails.
 
+**Verified live** (added after the attribution bug above was found): `app.test.ts` proves a JWT
+session sending `actor: "agent"` is recorded as `"user"` regardless, a PAT-authenticated request
+is always recorded as `"mcp"` regardless of what the body claims, a PAT request without
+`reasoning` gets a 400, and the ai-cutout route can't be spoofed either.
+`middleware/require-auth.test.ts` proves `req.authMethod` is set correctly for both credential
+types. `apps/api/src/mcp-transport.test.ts` is a real end-to-end MCP transport test — a real
+`Client`/`McpServer` pair connected via the SDK's `InMemoryTransport` (its own recommended
+in-process substitute for stdio, exercising identical JSON-RPC framing/validation without
+spawning a child process), talking to a real HTTP server and Postgres — proving the tool surface
+lists correctly, a real mutation applies and is attributed `actor='mcp'`, the reasoning
+requirement is enforced at the protocol layer, a PAT session can't reach another user's project
+(and never silently becomes scoped to it after a rejected attempt), and the render lifecycle
+tools (`render_preview`/`get_render_status`/`cancel_render`) work end-to-end. This closes the gap
+`server.test.ts`'s all-mocked coverage left open.
+
+**Also found and fixed**: `tools/mutation.ts` originally hand-duplicated all 17 mutation tool
+schemas as zod objects instead of generating them from `OperationSchema` — the same drift risk
+`apps/api`'s own `AGENT_TOOLS` generation exists to avoid, and already manifested (the hand-written
+`apply_effect` description omitted the real `EffectSchema`'s `split_screen`/`lut` variants). Fixed
+by iterating `OperationSchema.options` directly (mirroring `AGENT_TOOLS`'s own pattern —
+`schema.omit({ tool: true })` — just adapted to the MCP SDK's raw-shape `server.tool()` signature
+instead of a JSON-Schema document) and registering one generic handler for every operation. A new
+operation variant, or a changed field on an existing one, now shows up in the MCP tool surface
+automatically. Tool description *text* is still a small separate, hand-maintained map (low risk —
+wording, not validation shape — and legitimately might read differently for an MCP client than
+for Claude's native tool-calling).
+
 **Do not:** Introduce direct database writes from the MCP server, bypass `OperationSchema` validation,
-or allow mutations without a `reasoning` string.
+or allow mutations without a `reasoning` string. Do not hand-write a mutation tool's zod shape
+again — generate it from `OperationSchema.options`, the same way `AGENT_TOOLS` does. Do not derive `actor` from anything in the
+request body ever again — only `req.authMethod`, set exclusively by `requireAuth` from the
+credential that was actually verified.
 
 ---
 
-## ADR-027: Structured Multi-Agent Planning & Verification Pipeline (Phase B1/B2)
+## ADR-027: Real Mechanical Alignment/Verification Checks, Replacing a Non-Functional Facade
 
-**Decision:** Evolve the in-house agent edit loop (`runAgentEdit`) into structured pipeline
-stages:
-1. **Research**: Analyzes media summaries (speech, scenes, visual tags, beat grid, faces).
-2. **Plan**: Ordered list of intended operations and rationales before execution.
-3. **Alignment/Safety**: Validates intent against constraints (ADR-002, destructive limits).
-4. **Execution**: Issues validated mutations via `performOperation` with audit logging (ADR-005).
-5. **Verification**: Evaluates resulting EDL state against original request with confidence scoring.
+**Decision:** The first version of this ADR claimed `runAgentEdit` had grown five structured
+pipeline stages — Research, Plan, Alignment/Safety, Execution, Verification — and reported all
+five as "✅ Complete" in ROADMAP.md. That was false. On inspection: `alignmentIssues` was declared
+once and **never pushed to anywhere in the function**, so `alignment.safeToExecute` was always
+`true` no matter what a run actually did, despite the ADR text explicitly claiming this stage
+"validates intent against constraints (ADR-002, destructive limits)." `verification.score` was
+`appliedOperations.length > 0 || finalSummary ? 100 : 50` — never inspected the resulting EDL or
+compared it to the original request, despite claiming to "evaluate resulting EDL state against
+original request with confidence scoring." `research` relabeled booleans (`hasSpeech`, `hasBeats`,
+`detectedFaces`) that were already being computed elsewhere — no new capability. `buildSystemPrompt`
+was byte-for-byte unchanged — the model was never asked to research, plan, self-check alignment,
+or verify anything; every "stage" was server-side bookkeeping wrapped around the exact same
+single-pass tool-calling loop that existed before this ADR. Zero test coverage existed for any of
+it. TESTING.md separately claimed nine specific named tests for the MCP/PAT work (ADR-026) that
+did not exist anywhere in the repo (confirmed via a repo-wide grep, zero matches) — a second,
+independent instance of documentation describing work that was never done.
 
-**Phase B1 (implemented)**: Produces structured stages within the single-turn budget to avoid
-multi-call latency and token cost inflation.
+**What this ADR actually now does**, replacing the facade above: `alignment.issues` and
+`verification.score` are real, mechanically-computed signals derived from what a given run
+actually did — computed entirely server-side, with **zero additional model calls**, matching
+MCP_AND_AGENT_PLAN.md's B1 tier ("cheap, ship first" — restructuring the model's own output into
+a genuine multi-call research/plan/alignment/verification pipeline is B2, still not built, see
+"Not done" below).
 
-**Phase B2 (deferred)**: Multi-model orchestration with distinct specialist model calls is
-documented as a future checkpoint, gated on evaluating whether B1 single-pass structure is
-sufficient.
+- **Alignment** (`loop.ts`) fires on three real conditions, tracked during the loop's existing
+  tool-call execution — no new bookkeeping infrastructure needed, just using data already
+  available: (1) destructive scope creep — a track that had more than one clip before the run
+  and has zero after it, or the run removed more than half the timeline's total clips, only
+  checked when a `remove_clip` actually happened; (2) three or more rejected (invalid) tool calls
+  in one run — a real signal the model is confused or attempting unsupported edits, not
+  malicious, just worth surfacing; (3) exhausting `MAX_AGENT_TURNS` without the model ever
+  returning zero tool calls (the only way `finalSummary` gets set) — it never indicated it was
+  actually done.
+- **Verification**'s `score` is now a real structural success rate:
+  `applied / (applied + rejected) * 100` — not semantic verification that the result matches the
+  user's request (that needs a render + a vision-capable check against actual pixels, or a
+  second model call reviewing the first's work — both genuinely B2, not built here), but a real,
+  computed number reflecting what fraction of attempted operations actually validated, as
+  opposed to the previous version's near-constant 100.
+- `research` and `plan`'s existing (honest, if modest) behavior is unchanged — `research` reports
+  real facts about the input, `plan` logs each tool call's own reasoning immediately before that
+  call executes. Their doc comments now say plainly what they are: input-summary bookkeeping and
+  an execution log, not a distinct research or pre-execution-gated planning phase.
+
+**Verified live**: `loop.test.ts` gained four new cases proving these are real, not decorative —
+a run that first adds three clips then removes all three in a second run trips the
+destructive-scope-creep check (`alignment.issues` names the track, `safeToExecute: false`); a run
+issuing three deliberately-invalid tool calls trips the repeated-rejection check AND produces
+`verification.score: 0` (0 applied / 3 attempted); a clean, fully successful run reports
+`alignment.issues: []`, `safeToExecute: true`, `score: 100`, `approved: true`; running the
+existing `InfiniteAgentClient` test double (already used to prove `MAX_AGENT_TURNS` itself works)
+now also proves the turn-budget alignment issue fires. All 11 `loop.test.ts` cases (7 pre-existing
++ 4 new) pass against a live Postgres; full `apps/api` suite unaffected elsewhere.
+
+**Why:** A safety/quality feature that looks like it works but silently does nothing is worse than
+not having it at all — it's actively misleading, both to a developer reading DECISIONS.md and
+trusting "Alignment/Safety validates against ADR-002," and to a future reviewer who might see
+`stages.alignment.safeToExecute: true` in a response and take that as a real signal. Fixing it
+to genuinely compute something, even something modest and mechanical, closes that gap; leaving
+`AgentPlanningStage`'s doc comment honest about what B1 does and doesn't cover (see below) is
+meant to stop this from happening again.
+
+**Not done** (genuinely B2, not a repeat of the earlier overclaiming — see
+`MCP_AND_AGENT_PLAN.md`): the model itself is never asked to produce a plan, self-critique its
+own alignment, or verify its own output — every check here is mechanical, computed from data the
+loop already had, with no extra model call. A real B2 research/plan/alignment/verification
+pipeline (distinct model calls, or at minimum a restructured single-call prompt asking the model
+to explicitly commit to a plan before any tool call and self-critique after) is still future
+work, gated on the same cost/latency tradeoff analysis `MCP_AND_AGENT_PLAN.md` already lays out.
+Semantic verification against the user's actual request (rendering a preview and inspecting it,
+or a second model call reviewing the first's work) is also not built.
+
+**Do not:** Report a stage as "done" in ROADMAP.md/DECISIONS.md without a test proving it
+computes something real — this ADR's own first draft is the cautionary example. Do not add a
+new alignment/verification signal without a corresponding `loop.test.ts` case proving it actually
+fires under a real triggering condition, not just that the field exists in the return shape.

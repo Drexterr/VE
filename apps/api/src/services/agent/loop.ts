@@ -25,6 +25,19 @@ const RECENT_OPERATIONS_HISTORY_LIMIT = 20;
 
 export type AppliedOperation = { tool: string; args: unknown; reasoning: string | null };
 
+/**
+ * ADR-027, corrected: an earlier version of this type's fields were never actually populated —
+ * `alignment.issues` was declared but nothing ever pushed to it, so `safeToExecute` was always
+ * `true` regardless of what the run actually did, and `verification.score` was a near-constant
+ * that never inspected what got built. Every field below is now a real, mechanically-computed
+ * signal derived from what this run actually did — NOT semantic verification against the user's
+ * original prompt (that needs a render + vision-capable check against actual pixels, a real
+ * B2-scope lift per MCP_AND_AGENT_PLAN.md, not built here) and NOT a second model call reviewing
+ * its own plan before executing (also B2 — a genuine pre-execution gate needs the model to
+ * commit to a full plan before any tool call, which the Claude Messages API doesn't give you for
+ * free within one turn). This is the honest B1 tier: cheap, real, mechanical checks over the
+ * operations actually attempted, computed with zero extra model calls.
+ */
 export type AgentPlanningStage = {
   research: {
     mediaCount: number;
@@ -35,6 +48,9 @@ export type AgentPlanningStage = {
   };
   plan: Array<{ step: number; action: string; rationale: string }>;
   alignment: {
+    /** Real, mechanically-detected concerns — destructive scope creep, repeated invalid tool
+     * calls, or exhausting the turn budget without the model indicating it was done. Not an
+     * LLM-graded safety review. */
     issues: string[];
     safeToExecute: boolean;
   };
@@ -42,6 +58,9 @@ export type AgentPlanningStage = {
     appliedCount: number;
   };
   verification: {
+    /** Structural success rate: what fraction of attempted operations actually validated and
+     * applied (100 - rejection rate), not a semantic check that the result matches what the
+     * user asked for. */
     score: number;
     issues: string[];
     approved: boolean;
@@ -118,6 +137,13 @@ export async function runAgentEdit(params: {
   const planSteps: Array<{ step: number; action: string; rationale: string }> = [];
   const alignmentIssues: string[] = [];
   const verificationIssues: string[] = [];
+  let rejectedCallCount = 0;
+  let removedClipCount = 0;
+
+  // Alignment's destructive-scope-creep check needs a "before" snapshot — computed here, once,
+  // rather than re-deriving it from edl_operations after the fact.
+  const originalTotalClips = edl.tracks.reduce((sum, t) => sum + t.clips.length, 0);
+  const originalClipCountByTrack = new Map(edl.tracks.map((t) => [t.id, t.clips.length]));
 
   const messages: AgentMessage[] = [{ role: "user", content: [{ type: "text", text: userPromptText }] }];
   const appliedOperations: AppliedOperation[] = [];
@@ -190,6 +216,7 @@ export async function runAgentEdit(params: {
           });
           edl = applied.edl;
           edlVersionId = applied.edlVersionId;
+          if (call.name === "remove_clip") removedClipCount++;
           appliedOperations.push({ tool: call.name, args: call.input, reasoning: result.reasoningText });
           toolResults.push({ type: "tool_result", tool_use_id: call.id, content: "applied" });
         }
@@ -197,12 +224,50 @@ export async function runAgentEdit(params: {
         // Rejected back to the model, never partially applied (ARCHITECTURE.md's EDL section) —
         // the model sees exactly why and can retry with a corrected call next turn.
         const message = err instanceof Error ? err.message : String(err);
+        rejectedCallCount++;
         verificationIssues.push(`Tool ${call.name} rejected: ${message}`);
         toolResults.push({ type: "tool_result", tool_use_id: call.id, content: `rejected: ${message}`, is_error: true });
       }
     }
     messages.push({ role: "user", content: toolResults });
   }
+
+  // Destructive-scope-creep: did this run wipe out a track (or most of the timeline) that had
+  // real content before it started? A model correctly handling "remove the boring middle part"
+  // looks identical, in isolation, to one that misunderstood "trim this down" as "delete
+  // everything" — the only mechanical signal available without re-reading the prompt is how much
+  // of what existed before is gone now, so that's what this checks. Only fires when removals
+  // actually happened; a project that started empty or a run that never called remove_clip can't
+  // trip it.
+  const finalClipCountByTrack = new Map(edl.tracks.map((t) => [t.id, t.clips.length]));
+  if (removedClipCount > 0) {
+    for (const [trackId, before] of originalClipCountByTrack) {
+      const after = finalClipCountByTrack.get(trackId) ?? 0;
+      if (before > 1 && after === 0) {
+        alignmentIssues.push(`Track ${trackId} had ${before} clip(s) before this edit and now has none.`);
+      }
+    }
+    const finalTotalClips = edl.tracks.reduce((sum, t) => sum + t.clips.length, 0);
+    if (originalTotalClips > 0 && finalTotalClips <= originalTotalClips * 0.5) {
+      alignmentIssues.push(
+        `More than half the timeline's clips were removed (${originalTotalClips} → ${finalTotalClips}) — confirm this matches what was asked, not a broader cut than intended.`,
+      );
+    }
+  }
+  if (rejectedCallCount >= 3) {
+    alignmentIssues.push(`${rejectedCallCount} tool call(s) were rejected as invalid — the agent may be confused or attempting unsupported edits.`);
+  }
+  if (finalSummary === null) {
+    // The for-loop ran out its full MAX_AGENT_TURNS budget without the model ever returning
+    // zero tool calls (the only way finalSummary gets set) — it never indicated it was done.
+    alignmentIssues.push(`Hit the ${MAX_AGENT_TURNS}-turn budget without the agent indicating it was finished.`);
+  }
+
+  // Structural success rate: what fraction of attempted operations actually validated and
+  // applied. Real and computed from this run's own data, but NOT semantic verification that the
+  // result matches the user's request — see AgentPlanningStage's doc comment.
+  const totalAttempted = appliedOperations.length + rejectedCallCount;
+  const successRate = totalAttempted > 0 ? Math.round((appliedOperations.length / totalAttempted) * 100) : finalSummary !== null ? 100 : 0;
 
   const stages: AgentPlanningStage = {
     research: {
@@ -221,9 +286,9 @@ export async function runAgentEdit(params: {
       appliedCount: appliedOperations.length,
     },
     verification: {
-      score: appliedOperations.length > 0 || finalSummary ? 100 : 50,
+      score: successRate,
       issues: verificationIssues,
-      approved: verificationIssues.length === 0,
+      approved: successRate >= 70,
     },
   };
 

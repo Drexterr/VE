@@ -206,7 +206,7 @@ export const api = {
   ) =>
     request<{ edl: EDL; edlVersionId: string; cutout: AiCutout }>(`/projects/${projectId}/clips/${clipId}/ai-cutout`, {
       method: "POST",
-      body: JSON.stringify({ settings, actor: "user" }),
+      body: JSON.stringify({ settings }),
     }),
 
   getAiCutoutStatus: (projectId: string, clipId: string) =>

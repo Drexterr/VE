@@ -112,23 +112,17 @@ export class ApiClient {
   }
 
   // --- Mutation Tool Path (ADR-001 / ADR-010: single validated path) ---
-  async patchEdl(
-    projectId: string,
-    operation: unknown,
-    reasoning: string,
-    actor: "mcp" = "mcp",
-  ): Promise<{ edl: EDL; edlVersionId: string }> {
-    return this.request<{ edl: EDL; edlVersionId: string }>(
-      `/projects/${encodeURIComponent(projectId)}/edl`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({
-          operation,
-          reasoning,
-          actor,
-        }),
-      },
-    );
+  // No `actor` field in the body — the API derives it server-side from the PAT this client
+  // authenticates with (req.authMethod === "pat" -> "mcp"), never from anything the caller
+  // supplies. A body-level actor field used to be trusted here and was a real, live spoofing
+  // bug (any JWT-authenticated web session could claim actor="agent"); removed rather than left
+  // as a harmless-looking no-op, so nothing about this client's shape implies the server still
+  // reads it.
+  async patchEdl(projectId: string, operation: unknown, reasoning: string): Promise<{ edl: EDL; edlVersionId: string }> {
+    return this.request<{ edl: EDL; edlVersionId: string }>(`/projects/${encodeURIComponent(projectId)}/edl`, {
+      method: "PATCH",
+      body: JSON.stringify({ operation, reasoning }),
+    });
   }
 
   // --- Media Read Tools ---

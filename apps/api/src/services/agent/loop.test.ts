@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { pool } from "../../db/pool.js";
-import { createProjectWithDefaultTimeline, DEFAULT_CAPTION_TRACK_ID } from "../projects/create.js";
+import { createProjectWithDefaultTimeline, DEFAULT_CAPTION_TRACK_ID, DEFAULT_VIDEO_TRACK_ID } from "../projects/create.js";
 import type { AgentClient, AgentMessage, AgentTurnResult } from "./client.js";
 import { InsufficientCreditsError, MAX_AGENT_TURNS, runAgentEdit } from "./loop.js";
 
@@ -221,5 +221,118 @@ describe("runAgentEdit", () => {
 
     const versions = await pool.query("SELECT id FROM edl_versions WHERE project_id = $1", [project.id]);
     expect(versions.rows).toHaveLength(1); // only init_project — the loop never got to apply anything
+  });
+
+  // ADR-027 addendum: alignment.issues and verification.score used to be dead/near-constant —
+  // these prove the real, mechanically-computed replacements.
+  describe("stages.alignment and stages.verification (ADR-027 addendum)", () => {
+    function addClipCall(id: string, clipId: string) {
+      return {
+        id,
+        name: "add_clip_to_timeline",
+        input: {
+          track_id: DEFAULT_VIDEO_TRACK_ID,
+          clip: { id: clipId, media_id: "media-x", in_point_sec: 0, out_point_sec: 1, start_time_sec: 0, effects: [], keyframes: [] },
+        },
+      };
+    }
+    function removeClipCall(id: string, clipId: string) {
+      return { id, name: "remove_clip", input: { clip_id: clipId } };
+    }
+
+    it("flags destructive scope creep when a run wipes out a track that had real content", async () => {
+      const userId = await seedUser(100);
+      const project = await createProjectWithDefaultTimeline(userId, "agent-test-destructive");
+
+      // First run: populate the video track with 3 real clips.
+      await runAgentEdit({
+        projectId: project.id,
+        userId,
+        prompt: "add three clips",
+        client: new ScriptedAgentClient([
+          {
+            toolCalls: [addClipCall("a1", "clip-a"), addClipCall("a2", "clip-b"), addClipCall("a3", "clip-c")],
+            reasoningText: "building out the timeline",
+            stopReason: "tool_use",
+          },
+          { toolCalls: [], reasoningText: "done", stopReason: "end_turn" },
+        ]),
+      });
+
+      // Second run: remove all three in one turn.
+      const result = await runAgentEdit({
+        projectId: project.id,
+        userId,
+        prompt: "remove everything",
+        client: new ScriptedAgentClient([
+          {
+            toolCalls: [removeClipCall("r1", "clip-a"), removeClipCall("r2", "clip-b"), removeClipCall("r3", "clip-c")],
+            reasoningText: "clearing the timeline",
+            stopReason: "tool_use",
+          },
+          { toolCalls: [], reasoningText: "done", stopReason: "end_turn" },
+        ]),
+      });
+
+      expect(result.stages.alignment.safeToExecute).toBe(false);
+      expect(result.stages.alignment.issues.some((i) => i.includes(DEFAULT_VIDEO_TRACK_ID))).toBe(true);
+    });
+
+    it("flags repeated rejected tool calls and lowers the verification score accordingly", async () => {
+      const userId = await seedUser(100);
+      const project = await createProjectWithDefaultTimeline(userId, "agent-test-rejected");
+
+      const badTrim = { id: "bad", name: "trim_clip", input: { clip_id: "does-not-exist", new_in: 0, new_out: 1 } };
+      const result = await runAgentEdit({
+        projectId: project.id,
+        userId,
+        prompt: "trim something that doesn't exist",
+        client: new ScriptedAgentClient([
+          { toolCalls: [{ ...badTrim, id: "bad-1" }, { ...badTrim, id: "bad-2" }, { ...badTrim, id: "bad-3" }], reasoningText: "trying", stopReason: "tool_use" },
+          { toolCalls: [], reasoningText: "giving up", stopReason: "end_turn" },
+        ]),
+      });
+
+      expect(result.stages.alignment.issues.some((i) => i.includes("3 tool call"))).toBe(true);
+      expect(result.stages.alignment.safeToExecute).toBe(false);
+      expect(result.stages.verification.score).toBe(0); // 0 applied / 3 attempted
+      expect(result.stages.verification.approved).toBe(false);
+    });
+
+    it("reports a clean, fully successful run as safe and fully verified", async () => {
+      const userId = await seedUser(100);
+      const project = await createProjectWithDefaultTimeline(userId, "agent-test-clean");
+
+      const result = await runAgentEdit({
+        projectId: project.id,
+        userId,
+        prompt: "add a caption",
+        client: new ScriptedAgentClient([
+          { toolCalls: [textOverlayCall("call-1", "hello")], reasoningText: "adding a hook", stopReason: "tool_use" },
+          { toolCalls: [], reasoningText: "done", stopReason: "end_turn" },
+        ]),
+      });
+
+      expect(result.stages.alignment.issues).toEqual([]);
+      expect(result.stages.alignment.safeToExecute).toBe(true);
+      expect(result.stages.verification.score).toBe(100);
+      expect(result.stages.verification.approved).toBe(true);
+    });
+
+    it("flags exhausting the turn budget without the model ever indicating it was done", async () => {
+      const userId = await seedUser(1000);
+      const project = await createProjectWithDefaultTimeline(userId, "agent-test-maxturns-alignment");
+
+      const result = await runAgentEdit({
+        projectId: project.id,
+        userId,
+        prompt: "keep going forever",
+        client: new InfiniteAgentClient(),
+      });
+
+      expect(result.summary).toBeNull();
+      expect(result.stages.alignment.issues.some((i) => i.includes("turn budget"))).toBe(true);
+      expect(result.stages.alignment.safeToExecute).toBe(false);
+    });
   });
 });

@@ -36,9 +36,16 @@ edlRouter.patch(
   ...ownerGate,
   asyncHandler(async (req, res) => {
     try {
-      const { operation, actor: rawActor, reasoning } = req.body ?? {};
-      const actor: "agent" | "user" | "mcp" =
-        rawActor === "mcp" || rawActor === "agent" ? rawActor : "user";
+      const { operation, reasoning } = req.body ?? {};
+      // `actor` is derived from HOW the caller authenticated, never from the request body — a
+      // body field is caller-supplied and any authenticated user could set it to "agent" to
+      // forge the audit trail (found live: a plain JWT session sending `actor: "agent"` was
+      // accepted and recorded as such before this fix). The in-house agent never reaches this
+      // route at all — it calls performOperation directly with "agent" hardcoded server-side
+      // (loop.ts) — so every request that DOES reach this route is either a PAT-authenticated
+      // MCP client or a JWT-authenticated human, and those are the only two attributions this
+      // route can ever legitimately produce.
+      const actor: "user" | "mcp" = req.authMethod === "pat" ? "mcp" : "user";
 
       if (actor === "mcp" && (!reasoning || typeof reasoning !== "string" || !reasoning.trim())) {
         return res.status(400).json({ error: "reasoning is required for MCP mutations" });

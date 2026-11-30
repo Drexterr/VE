@@ -3,12 +3,38 @@
 Phases below follow `ai-video-editor-SRD.md` §11, expanded into concrete build tasks. Each phase
 should end with something demoable end-to-end, not a pile of half-finished pieces.
 
-**2026-08-26 — Phase A (Local MCP Server) & Phase B1 (Structured Multi-Agent Planning) Complete (ADR-026, ADR-027).**
-`apps/mcp-server` package created, exposing the complete 16-tool mutation surface with required `reasoning`
-parameter (ADR-005), 11 read tools, and 5 render lifecycle tools (ADR-024) to Claude Desktop / Claude Code
-over stdio using the user's Claude subscription. Personal Access Token (PAT) authentication with SHA-256 hashed
-storage implemented. In-house agent loop evolved to produce structured Research, Plan, Alignment, Execution,
-and Verification stages.
+**2026-08-26 — Phase A (Local MCP Server) landed; Phase B1's first draft was non-functional and
+has been corrected (ADR-026, ADR-027).** `apps/mcp-server` package created, exposing the mutation
+surface with required `reasoning` (ADR-005), read tools, and render lifecycle tools (ADR-024) to
+Claude Desktop / Claude Code over stdio using the user's Claude subscription. PAT authentication
+with SHA-256-hashed storage implemented. **Found and fixed live, before this was trusted as
+done**: the PATCH route this all funnels through derived `actor` from a client-supplied body
+field instead of the authenticating credential — a plain JWT session could forge `actor: "agent"`
+in the audit trail, proven with a real request against a real database. Fixed by deriving `actor`
+from `req.authMethod` (set by `requireAuth`) exclusively. **Also found**: the first version of
+"Phase B1 — structured Research/Plan/Alignment/Execution/Verification stages" was reported
+complete here but the Alignment stage never actually checked anything (`alignmentIssues` was
+declared but never populated) and Verification never inspected the actual result — both were
+decorative. Replaced with real, mechanically-computed checks (destructive-scope-creep detection,
+repeated-invalid-tool-call detection, turn-budget-exhaustion detection, and a real applied/attempted
+success-rate score) — see ADR-027 for the honest before/after and DECISIONS.md's own admission
+that its first draft overclaimed. A genuine model-driven multi-agent pipeline (B2) is still not
+built.
+
+**2026-08-27 — Phase A's remaining gaps closed: real MCP transport test, schema-generation
+fix.** Two things flagged as still-open after the above landed, both now closed. (1)
+`apps/mcp-server/src/tools/mutation.ts` hand-duplicated all 17 mutation tool schemas instead of
+generating them from `OperationSchema` — already drifted (the hand-written `apply_effect`
+description was missing real `split_screen`/`lut` variants) — now generated directly from
+`OperationSchema.options`, the same source `AGENT_TOOLS` (apps/api) generates from. (2) Every
+existing MCP test mocked `global.fetch` — nothing had ever connected a real MCP client to a real
+running server against a real API + database. `apps/api/src/mcp-transport.test.ts` now does
+exactly that via the SDK's `InMemoryTransport`: lists the real tool surface, applies a real
+mutation attributed `actor='mcp'`, proves the reasoning requirement is enforced at the protocol
+layer, proves a PAT session can't reach (or silently become scoped to) another user's project,
+and exercises `render_preview`/`get_render_status`/`cancel_render` end-to-end. See DECISIONS.md's
+ADR-026 addendum and TESTING.md for detail; still not done: a manual smoke test with an actual
+Claude Desktop/Claude Code client (not automatable from here — see `docs/CLAUDE_MCP_GUIDE.md`).
 
 ## Phase Status
 
@@ -19,8 +45,8 @@ and Verification stages.
 | 2 | Iterative Refinement + Full NLE Parity | 🟡 Mostly Complete — refinement loop, full render-side effect stack (chroma key, blur/vignette/lut/duotone/freeze-frame, keyframed animation, audio ducking, AI background removal) all built and **verified live** against real ffmpeg/mediapipe, not just unit tests. Deferred: `split_screen` compilation (schema gap, see ADR-015), AI-cutout `background_source: "media"`, and Meta App Review (non-engineering, needs a human with platform/business account access) — see notes below |
 | 3 | Reference-Video Replication | 🟡 Engineering complete, verified live — legal sign-off given 2026-07-28 (see ADR-002 addendum). Transition-type classification and text-overlay timing not implemented (documented gaps); real-world usefulness is bounded by Instagram's oEmbed API not exposing raw media URLs for arbitrary posts (a platform-access limit, not a code gap); formal legal review of the shipped extraction boundary still needs an actual lawyer, not an engineer |
 | 4 | Direct Publishing + Scale | 🟡 Engineering complete, verified live against a stub Meta client — the container-create/poll/publish state machine, OAuth connect flow, rate limiting, and duration validation all work end-to-end. Also found and fixed a real, previously-invisible bug while building this: `add_transition` validated and "applied" since Phase 1 but the render compiler never actually rendered a transition — always hard-cut regardless (see ADR-016's neighbor fix). **Product decision 2026-07-29: not pursuing Meta App Review** — see note directly below the table |
-| A | Local MCP Server | ✅ Complete — `apps/mcp-server` over stdio, PAT authentication, full mutation/read/render tool surface, actor `mcp` attribution, mandatory reasoning, subscription-first (ADR-026) |
-| B1 | Structured AI Planning | ✅ Complete — in-house agent produces structured Research, Plan, Alignment, Execution, and Verification stages (ADR-027) |
+| A | Local MCP Server | ✅ Complete — `apps/mcp-server` over stdio, PAT authentication, full mutation/read/render tool surface, actor `mcp` attribution (a client-side spoofing bug found and fixed live), mandatory reasoning, subscription-first (ADR-026) |
+| B1 | Real Alignment/Verification Checks | ✅ Complete (corrected) — a first draft claimed this was done but the Alignment/Verification stages were non-functional; replaced with real, mechanically-computed checks over what a run actually did (ADR-027). A genuine model-driven multi-agent pipeline (B2) is not built |
 
 **2026-07-29 product decision — Phase 4's publish flow is on hold, not being ripped out.**
 Direct publishing only pays for itself at *volume* (an agency/team publishing many Reels a day,

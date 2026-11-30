@@ -379,18 +379,80 @@ TestOAuthState_ForgedState_RejectedBeforeMetaCall // /auth/instagram/callback wi
 
 ## Priority 10 — MCP Server & Personal Access Token Auth (ADR-026)
 
-`apps/mcp-server` exposes all EDL mutations, read tools, and render lifecycle controls over stdio:
+**Correction**: this section previously listed nine specific named tests
+(`TestMCP_RequiresReasoningOnMutations`, `TestMCP_SessionProjectIsolation`,
+`TestMCP_RenderLifecycle_PreviewCancelRetry`, `TestPAT_HashDeterministic`, etc.) as this
+feature's coverage. None of them existed anywhere in the repo — confirmed by a repo-wide grep
+returning zero matches for every one of those names. What follows is the actual coverage, as of
+the fix.
+
+`services/auth/pat.test.ts` — PAT service logic (hashing, `pat_`-prefix generation, expiry
+computation), with the repository layer mocked (`vi.spyOn` on `personal_access_tokens.ts`'s
+functions) — real coverage of the actual hashing/generation code, but not a live-DB test; the
+live-DB proof is `app.test.ts`'s tests below instead.
+
+`middleware/require-auth.test.ts` — the middleware itself, with `verifyAccessToken`/`verifyPAT`
+mocked: rejects a missing/malformed header, accepts a valid JWT and a valid `pat_`-prefixed
+token (asserting `req.authMethod` is set to `"jwt"`/`"pat"` respectively — the field the actor-
+attribution fix below depends on), and rejects an invalid token of either kind.
+
+`app.test.ts` (real Postgres, no mocking) — the actor-attribution fix found live during review
+(a client-supplied `actor` body field was being trusted — see ADR-027's addendum in
+DECISIONS.md): a JWT session sending `actor: "agent"` is recorded as `"user"` regardless; a real
+PAT (via `createPAT`) is always recorded as `"mcp"` regardless of what the body claims; a PAT
+request without `reasoning` gets a 400; the ai-cutout route can't be spoofed either. Plus the
+existing route-wiring tests for `POST /renders/:id/cancel` and `/retry`.
+
+`apps/mcp-server/src/server.test.ts` — unit tests with `global.fetch` mocked (config loading,
+`McpSession`'s active-project tracking, `ApiClient`'s header/error-mapping behavior, and that
+`patchEdl` sends `reasoning` but no `actor` field).
+
+`apps/api/src/mcp-transport.test.ts` (real Postgres, real HTTP server on an ephemeral port, real
+MCP `Client`/`McpServer` pair connected via `@modelcontextprotocol/sdk`'s `InMemoryTransport` —
+the SDK's own recommended in-process substitute for stdio; it exercises the identical JSON-RPC
+framing and tool-schema validation a real stdio transport would, just without spawning a child
+process) — the real end-to-end test that used to be a documented gap:
 
 ```
-TestPAT_HashDeterministic                   // SHA-256 hash is consistent and unique
-TestPAT_CreateReturnsPrefixedToken          // Token has pat_ prefix, raw token returned once
-TestPAT_VerifyActiveToken                   // Returns user_id, touches last_used_at
-TestPAT_RejectRevokedOrExpiredToken         // Rejects revoked / expired tokens with InvalidTokenError
-TestRequireAuth_SupportsJwtAndPat           // Middleware accepts both 7-day JWTs and pat_ tokens
-TestMCP_RequiresReasoningOnMutations        // Mutating tool calls fail schema validation without reasoning (ADR-005)
-TestMCP_UsesSameMutationPath                // Dispatches to PATCH /projects/:id/edl with actor='mcp'
-TestMCP_SessionProjectIsolation             // use_project scopes context, cross-user access rejected with 404/403
-TestMCP_RenderLifecycle_PreviewCancelRetry  // Exposes render_preview, cancel_render, retry_render over MCP
+lists the real, schema-generated tool surface           // update_clip_text present — would be
+                                                          // silently missing from a hand-written list
+use_project + a real mutation -> actor='mcp' in the DB   // real edl_versions/edl_operations rows
+missing reasoning -> rejected at the protocol layer      // McpError before any HTTP call is made
+one user's PAT cannot reach another user's project       // use_project fails closed, and the
+                                                          // session never silently becomes scoped
+render_preview / get_render_status / cancel_render       // real render_jobs rows, real state
+  all work over the real MCP transport                      transitions, via MCP tool calls
+```
+
+Building this test caught two wrong assumptions in the test itself, not bugs in the
+implementation: the MCP SDK's `Client.callTool()` surfaces a server-side schema-validation
+`McpError` as a resolved `{isError: true, ...}` result, not a rejected promise (confirmed by
+running it, not by reading the server-side `throw` and assuming); and
+`createProjectWithDefaultTimeline` already writes one real `edl_operations` row
+(`tool: "init_project"`) during provisioning, so a "zero operations" assertion after a rejected
+attack needs to account for that baseline rather than assume a fresh project starts at zero.
+
+Also fixed as part of this: `apps/mcp-server/src/tools/mutation.ts` originally hand-duplicated
+all 17 mutation tool schemas — already found drifted from the real `EffectSchema` (missing
+`split_screen`/`lut`) — instead of generating them from `OperationSchema`, the same source of
+truth `apps/api`'s own `AGENT_TOOLS` generates from. Now derived directly, the same way; the
+`update_clip_text` presence check in the test above is what proves this — that tool didn't exist
+when the original hand-written list was written, so its absence would have been silent.
+
+**ADR-027 (real alignment/verification checks, correcting a non-functional first draft)** —
+`services/agent/loop.test.ts` gained 4 cases (11 total in the file, all against real Postgres),
+each proving the check actually fires under the condition it claims to detect, not just that the
+field exists in the response shape:
+
+```
+adds 3 clips then removes all 3 in a second run -> alignment.issues names the track,
+  safeToExecute: false
+issues 3 deliberately-invalid tool calls in one turn -> alignment flags the rejection count,
+  verification.score: 0 (0 applied / 3 attempted)
+a clean, fully successful single-operation run -> alignment.issues: [], safeToExecute: true,
+  verification.score: 100, approved: true
+the existing InfiniteAgentClient double (already used for TestAgent_MaxTurns_Enforced) also
+  trips the turn-budget alignment issue
 ```
 
 ---

@@ -20,11 +20,16 @@ aiCutoutRouter.post(
   ...ownerGate,
   asyncHandler(async (req, res) => {
     try {
+      // Same fix as edl.ts's PATCH route: `actor` must come from how the caller authenticated,
+      // never a request body field — a JWT-authenticated user could otherwise set actor="agent"
+      // and have it recorded as such in the audit trail. The in-house agent never calls this
+      // HTTP route (loop.ts calls requestAiCutout directly, in-process, with "agent" hardcoded),
+      // so a "user" or "mcp" derivation covers every legitimate caller of this route.
       const result = await requestAiCutout({
         projectId: req.params.projectId,
         clipId: req.params.clipId,
         settings: req.body?.settings ?? {},
-        actor: req.body?.actor === "agent" ? "agent" : "user",
+        actor: req.authMethod === "pat" ? "mcp" : "user",
       });
       res.status(202).json(result);
     } catch (err) {

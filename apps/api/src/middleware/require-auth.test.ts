@@ -59,7 +59,7 @@ describe("requireAuth Middleware", () => {
     expect(next).not.toHaveBeenCalled();
   });
 
-  it("authenticates valid JWT Bearer token and sets req.userId", async () => {
+  it("authenticates valid JWT Bearer token, sets req.userId, and records authMethod='jwt'", async () => {
     const userId = randomUUID();
     const jwtSpy = vi.spyOn(tokensService, "verifyAccessToken").mockReturnValue(userId);
     const { req, res, next } = mockRequestResponse("Bearer valid_jwt_token");
@@ -68,12 +68,16 @@ describe("requireAuth Middleware", () => {
 
     expect(jwtSpy).toHaveBeenCalledWith("valid_jwt_token");
     expect(req.userId).toBe(userId);
+    // routes/edl.ts (and the ai-cutout route) derive an EDL mutation's `actor` from this field,
+    // not from anything the request body claims — a JWT session must never be attributable to
+    // "mcp".
+    expect(req.authMethod).toBe("jwt");
     expect(next).toHaveBeenCalled();
 
     jwtSpy.mockRestore();
   });
 
-  it("authenticates valid PAT Bearer token (pat_ prefix) and sets req.userId", async () => {
+  it("authenticates valid PAT Bearer token (pat_ prefix), sets req.userId, and records authMethod='pat'", async () => {
     const userId = randomUUID();
     const patSpy = vi.spyOn(patService, "verifyPAT").mockResolvedValue(userId);
     const { req, res, next } = mockRequestResponse("Bearer pat_secret_token_123");
@@ -82,6 +86,7 @@ describe("requireAuth Middleware", () => {
 
     expect(patSpy).toHaveBeenCalledWith("pat_secret_token_123");
     expect(req.userId).toBe(userId);
+    expect(req.authMethod).toBe("pat");
     expect(next).toHaveBeenCalled();
 
     patSpy.mockRestore();
